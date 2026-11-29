@@ -29,6 +29,29 @@ constexpr int64_t kChunkTokens = 256;
 // (a header per layer and per buffer, plus the trailer), or a window would not fit in the object it is written to.
 constexpr int64_t kObjectSlackBytesPerToken = 64;
 
+
+// What a lookup's answer means: LMCache answers per chunk (an array of counts) or with a count/flag; anything non-zero
+// is "the store thinks it has this chunk".
+bool lookup_hit(const msgpack::Value& v) {
+    if (v.kind == msgpack::Value::Kind::array) {
+        for (const auto& e : v.arr) {
+            int64_t n = 0;
+            if (e.as_int(n) && n > 0) return true;
+        }
+        return false;
+    }
+    if (v.kind == msgpack::Value::Kind::map) {
+        if (const msgpack::Value* h = v.find("hit_chunks")) {
+            int64_t n = 0;
+            return h->as_int(n) && n > 0;
+        }
+        return false;
+    }
+    if (v.kind == msgpack::Value::Kind::boolean) return v.b;
+    if (v.kind == msgpack::Value::Kind::integer) return v.i > 0;
+    return false;
+}
+
 class ZmqStore : public LmcacheStore {
 public:
     ZmqStore(std::string endpoint, std::string model_name, int64_t bytes_per_token, int64_t instance_id)
@@ -175,23 +198,7 @@ public:
         // request but never answers must not cost more than a moment - the caller then treats it as a miss and
         // prefills.  Four seconds covers a busy store; thirty froze the first token of every request.
         if (!rpc_.call(Op::lookup, lookup_args, hit, why, 4000)) return lost("the store did not answer", why);
-        bool found = false;
-        if (hit.kind == msgpack::Value::Kind::array) {   // per-chunk flags: any non-zero entry is a hit
-            for (const auto& v : hit.arr) {
-                int64_t n = 0;
-                if (v.as_int(n) && n > 0) found = true;
-            }
-        } else if (hit.kind == msgpack::Value::Kind::map) {
-            if (const msgpack::Value* h = hit.find("hit_chunks")) {
-                int64_t n = 0;
-                if (h->as_int(n) && n > 0) found = true;
-            }
-        } else if (hit.kind == msgpack::Value::Kind::boolean) {
-            found = hit.b;
-        } else if (hit.kind == msgpack::Value::Kind::integer) {
-            found = hit.i > 0;
-        }
-        if (!found) {
+        if (!lookup_hit(hit)) {
             present = false;   // a miss, not an error
             return true;
         }
@@ -207,12 +214,20 @@ public:
         // Five tries, a second and a half each: a prefetch from a slower tier lands in milliseconds, and a store that
         // will not serve the object is better treated as a miss than waited on (this runs before the prefill, holding
         // the connection's lock).
-        for (int attempt = 0; attempt < 5 && !success; ++attempt) {
+        for (int attempt = 0; attempt < 4 && !success; ++attempt) {
             if (!rpc_.call(Op::prepare_retrieve, args, reply, why, 1500)) return lost("the store did not answer", why);
             const msgpack::Value* ok = reply.find("success");
             success = ok && ok->b;
             if (!success) {
-                // the object is in a slower tier: the lookup started its prefetch, give it a moment
+                // The directory said the chunk was there and the prefetch could not read it - an object evicted after
+                // the lookup, or a write that never landed (the store's own log says "the specified key does not
+                // exist" once per try).  Ask again rather than retrying a read that cannot work: a refreshed lookup
+                // either finds it or turns the answer into the miss it is.
+                if (!rpc_.call(Op::lookup, lookup_args, hit, why, 1500)) return lost("the store did not answer", why);
+                if (!lookup_hit(hit)) {
+                    present = false;
+                    return true;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }
