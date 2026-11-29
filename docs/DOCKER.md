@@ -126,7 +126,8 @@ screens; leave out what you do not care about.
 | `GPU` / `GPUS` | card numbers as the monitor lists them, `0` or `0,1`; empty or `all` = the engine's choice. Changing it later makes the model's run settings again (the files stay) | all that fit |
 | `GPU_ROLES` | a role for each card, `1=main,0=helper` (`main`, `helper`, `off`; cards you do not name are off; not together with `GPU` / `GPUS`). Passed to `launch --gpu-roles`; see [MULTI_GPU.md](MULTI_GPU.md) | none |
 | `TUNE` | `quick` (runtime depends on hardware and workload), `thorough`, `skip`; done once and kept in the preset (`RETUNE=1` tunes again) | `skip` |
-| `API_KEY` / `API_KEY_FILE` | the key clients must send ([below](#the-api-key)); the file form is for Docker secrets | made for you |
+| `API_KEY` / `API_KEY_FILE` | the key clients must send ([below](#the-api-key)); the file form is for Docker secrets. Use the **same** `API_KEY` on every container that shares `/data` | made for you once, then reused from the volume |
+| `STRATA_KEY_FILE` | where that shared key is kept (default `/data/state/api-key`); point it at a read-only secret you own to stop the container writing it at all | `/data/state/api-key` |
 | `TUNE_ALLOW_SMALL` | `1` passes `--tune-allow-small` to `launch` (allow tuning on a small card) | `0` |
 | `PORT` | the port inside the container | `8080` |
 | `PRESET` | the preset name in `/data` | `docker` |
@@ -169,9 +170,26 @@ Mount the folder with the model's GGUF files read-only and name it: `-v /srv/ggu
 The server listens on every address **inside** the container (that is what lets the published port work), and Strata does not
 serve beyond this computer without a key. So a key is always on:
 
-- **You set it** with `API_KEY` (16 characters or more; `openssl rand -hex 24` makes one) or `API_KEY_FILE`.
-- **You do not**: the first start makes one, keeps it in the volume, and the log tells you how to show it:
+- **You set it** with `API_KEY` (16 characters or more) or `API_KEY_FILE`. Generate it **once** and keep that value: the
+  `-e API_KEY=$(openssl rand -hex 24)` in the examples above makes a *new* key every time you re-run the command, which is
+  the usual reason the key seems to change. Put one fixed value in `.env` or a secret file, and pass the same `API_KEY` to
+  every container that shares `/data`.
+- **You do not**: the first start makes one and saves it in `/data/state/api-key`. Every later start — and every other
+  container using the same `/data`, even with a different `PRESET` — reuses that file instead of making another key, so
+  apps set up with it keep working. The log says `Reusing the API key already in /data/state/api-key ...`. Show it with:
   `docker exec strata strata launch --show-key --preset docker`.
+
+The file is replaced only when the key actually changes, so a restart does not even touch its timestamp; the write is atomic
+(a temporary file in the same directory, then `mv`), so the health check and `docker exec ... strata monitor` never read a
+half-written key. To own the file completely, mount a read-only secret and point at it — the container never writes it then,
+and the wrapper and health check read that same path:
+
+```sh
+-v /srv/strata/api-key:/run/secrets/api-key:ro -e STRATA_KEY_FILE=/run/secrets/api-key
+```
+
+If several containers start for the first time at once on an empty volume, each would make its own key: start one first, or
+give them all a common `API_KEY`.
 
 Publish the port as `-p 127.0.0.1:8080:8080` to keep it on this computer. Publish it as `-p 8080:8080` (or bind `0.0.0.0`) only
 when other computers should reach it, and then use a key you chose. Strata warns in the log when the key is short. Every
