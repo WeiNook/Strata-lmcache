@@ -13590,13 +13590,21 @@ int main(int argc, char** argv) {
         // another engine - or this one after a restart - can pick it up instead of reading the prompt again.  Off unless
         // STRATA_LMCACHE names a store.  Publishing happens on the background writer, so a request never waits for it,
         // and every failure only costs the reuse: the store is never on the request path's critical side.
-        std::unique_ptr<strata::core::LmcacheTier> lmcache_tier;
-        std::mutex lmcache_mu;   // one store connection, used from the writer thread and from the serve loop
+        // TWO connections, because the store answers one request at a time per connection: the serve loop reads through
+        // `lmcache_tier`, the background writer publishes through `lmcache_pub`.  With one connection a publish of a
+        // large conversation held the lock for its whole transfer (and, when the store stopped answering, for the
+        // whole timeout), and every request - including one that never touches the store - queued behind it.
+        std::unique_ptr<strata::core::LmcacheTier> lmcache_tier;   // reads, on the serve loop
+        std::mutex lmcache_mu;
+        std::unique_ptr<strata::core::LmcacheTier> lmcache_pub;    // writes, on the writer thread
+        std::mutex lmcache_pub_mu;
         if (const auto lc = strata::core::lmcache_settings(); lc.enabled) {
             const std::string name = lc.model.empty() ? std::string("strata") : lc.model;
             const int64_t instance = (int64_t) (std::chrono::steady_clock::now().time_since_epoch().count() & 0x7fffffff);
             lmcache_tier = std::make_unique<strata::core::LmcacheTier>(
                 lc, strata::core::lmcache_zmq_store(lc.rpc, name, lc.bytes_per_token, instance));
+            lmcache_pub = std::make_unique<strata::core::LmcacheTier>(
+                lc, strata::core::lmcache_zmq_store(lc.rpc, name, lc.bytes_per_token, instance ^ 0x5bd1e995));
             std::fprintf(stderr, "strata serve: shared cache: %s",
                          strata::core::lmcache_info_line(lc, lmcache_tier->stats()).c_str());
         }
@@ -13607,7 +13615,7 @@ int main(int argc, char** argv) {
         // Publish one parked image; never throws, never fails the caller.  The store's session is bound to the same
         // identity the SSD tier uses, computed here when that tier is off (a host without an NVMe disk).
         auto lmcache_publish = [&](const strata::core::SavedConversation& img, const char* why) {
-            if (!lmcache_tier || img.live.ids.empty()) return;
+            if (!lmcache_pub || img.live.ids.empty()) return;
             try {
                 if (!spill_id) {
                     std::string e;
@@ -13621,12 +13629,12 @@ int main(int argc, char** argv) {
                 }
                 std::string e;
                 std::vector<int32_t> ids(img.live.ids.begin(), img.live.ids.end());
-                std::lock_guard<std::mutex> lk(lmcache_mu);
+                std::lock_guard<std::mutex> lk(lmcache_pub_mu);
                 const auto t0 = Clock::now();
-                if (lmcache_tier->publish(img, *spill_id, ids, e)) {
+                if (lmcache_pub->publish(img, *spill_id, ids, e)) {
                     std::fprintf(stderr, "strata serve: shared cache: published %zu tokens (%s) in %.1f ms; %s", ids.size(),
                                  why, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                                 strata::core::lmcache_info_line(lmcache_tier->settings(), lmcache_tier->stats()).c_str());
+                                 strata::core::lmcache_info_line(lmcache_pub->settings(), lmcache_pub->stats()).c_str());
                 } else {
                     std::fprintf(stderr, "strata serve: shared cache: not published (%s): %s\n", why, e.c_str());
                 }
@@ -18808,7 +18816,10 @@ int main(int argc, char** argv) {
             // The shared tier above the SSD one (docs/LMCACHE.md): a sibling engine, or this one before a restart, may
             // already hold this prefix.  The store's session carries its hashes and its identity, both checked before
             // the image is used, so a stale or foreign entry is refused here rather than restored.
-            if (!from_ssd && lmcache_tier && stages.empty() && !ids.empty()) {
+            // The cost gate is checked before the connection's lock: a request whose prefix is too short to use the
+            // store must never queue behind a read that is already in flight.
+            if (!from_ssd && lmcache_tier && stages.empty() && !ids.empty() &&
+                (int64_t) ids.size() >= lmcache_tier->settings().min_tokens) {
                 strata::core::SessionFileIdentity lc_id;
                 std::string le;
                 bool have_id = false;

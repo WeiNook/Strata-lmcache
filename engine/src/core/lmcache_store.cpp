@@ -50,7 +50,7 @@ public:
         }
         // the server's chunk size must be the one the objects are shaped for
         msgpack::Value reply;
-        if (rpc_.call(Op::get_chunk_size, {}, reply, why, 10000)) {
+        if (rpc_.call(Op::get_chunk_size, {}, reply, why, 4000)) {
             int64_t chunk = 0;
             if (reply.as_int(chunk) && chunk != kChunkTokens) {
                 why = "the store's chunk size is " + std::to_string(chunk) + ", this engine writes " +
@@ -69,7 +69,7 @@ public:
         spec.num_physical_slots = kChunkTokens;
         msgpack::Writer w = spec.encode();
         std::vector<std::string> args{std::string(w.bytes().begin(), w.bytes().end())};
-        if (!rpc_.call(Op::register_context, args, reply, why, 20000)) {
+        if (!rpc_.call(Op::register_context, args, reply, why, 6000)) {
             dealer_.close();
             error_ = why;
             return false;
@@ -118,7 +118,7 @@ public:
             std::string(skipped.bytes().begin(), skipped.bytes().end()),
         };
         msgpack::Value reply;
-        if (!rpc_.call(Op::prepare_store, args, reply, why, 60000)) return false;
+        if (!rpc_.call(Op::prepare_store, args, reply, why, 6000)) return lost("the store did not answer", why);
 
         // the object itself: one tile shaped exactly as the context that was registered
         msgpack::Writer env;
@@ -131,7 +131,7 @@ public:
             std::string(inst.bytes().begin(), inst.bytes().end()),
             std::string(data_wire.bytes().begin(), data_wire.bytes().end()),
         };
-        if (!rpc_.call(Op::commit_store, commit_args, reply, why, 120000)) return false;
+        if (!rpc_.call(Op::commit_store, commit_args, reply, why, 8000)) return lost("the store did not answer", why);
         bool stored = false;
         if (!reply.as_bool(stored) || !stored) {
             why = "the store refused the object";
@@ -163,7 +163,7 @@ public:
         // A lookup is on the request's critical path: it runs before the prefill can start.  A store that accepts the
         // request but never answers must not cost more than a moment - the caller then treats it as a miss and
         // prefills.  Four seconds covers a busy store; thirty froze the first token of every request.
-        if (!rpc_.call(Op::lookup, lookup_args, hit, why, 4000)) return false;
+        if (!rpc_.call(Op::lookup, lookup_args, hit, why, 4000)) return lost("the store did not answer", why);
         bool found = false;
         if (hit.kind == msgpack::Value::Kind::array) {   // per-chunk flags: any non-zero entry is a hit
             for (const auto& v : hit.arr) {
@@ -193,20 +193,24 @@ public:
         msgpack::Value ignored;
         std::string release_why;
         bool success = false;
-        for (int attempt = 0; attempt < 20 && !success; ++attempt) {
-            if (!rpc_.call(Op::prepare_retrieve, args, reply, why, 10000)) return false;
+        // Five tries, a second and a half each: a prefetch from a slower tier lands in milliseconds, and a store that
+        // will not serve the object is better treated as a miss than waited on (this runs before the prefill, holding
+        // the connection's lock).
+        for (int attempt = 0; attempt < 5 && !success; ++attempt) {
+            if (!rpc_.call(Op::prepare_retrieve, args, reply, why, 1500)) return lost("the store did not answer", why);
             const msgpack::Value* ok = reply.find("success");
             success = ok && ok->b;
             if (!success) {
                 // the object is in a slower tier: the lookup started its prefetch, give it a moment
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }
         if (success) {
             const msgpack::Value* data = reply.find("data");
             if (data && !data->s.empty()) {
                 const bool decoded = decode_envelope(data->s, out, why);
-                rpc_.call(Op::commit_retrieve, args, ignored, release_why, 30000);
+                // (a release, not part of the answer: bounded, and never allowed to fail the read)
+                rpc_.call(Op::commit_retrieve, args, ignored, release_why, 1500);
                 if (!decoded) return false;
                 present = !out.empty();
                 if (present && out.size() != object_bytes()) {
@@ -219,7 +223,7 @@ public:
                 return true;
             }
         }
-        rpc_.call(Op::commit_retrieve, args, ignored, release_why, 30000);   // releases the read lock either way
+        rpc_.call(Op::commit_retrieve, args, ignored, release_why, 1500);   // releases the read lock; not waited on
         if (!success) {
             why = "the store has the object but would not serve it";
             return false;
@@ -229,6 +233,19 @@ public:
     }
 
 private:
+    // A store that stops answering must not hold the caller - or the request queued behind this connection's lock - for
+    // the whole timeout.  Dropping the socket is the only way back: the next call registers again on a fresh one, and a
+    // connection the store has wedged cannot poison the process.  A 1.5 MB object crosses a local socket in about a
+    // millisecond, so these budgets are generous by three orders of magnitude.
+    bool lost(const char* what, std::string& why) {
+        dealer_.close();
+        open_ = false;
+        if (why.empty()) why = what;
+        why += " (the connection was dropped)";
+        error_ = why;
+        return false;
+    }
+
     CacheKey make_key(const std::vector<int32_t>& tokens, int64_t start, int64_t end, const char* salt = "") const {
         CacheKey key;
         key.model_name = model_;
