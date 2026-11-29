@@ -93,6 +93,7 @@ STRATA_LMCACHE_NAMESPACE=qwen3.8-flash-next      # what this model registers as;
 | `STRATA_LMCACHE_REPLACE_RAM` | `1`: the store takes the place of the in-process conversation cache - a finished conversation is published and not parked here. See "Do I still need the RAM tier?" | 0 |
 | `STRATA_LMCACHE_BYTES_PER_TOKEN` | the state's size per token, which fixes the object shape. Both ends of a namespace must use the same value, so changing it invalidates what is stored under it | 19531 (~19 KB, this geometry) |
 | `STRATA_LMCACHE_MIN_TOKENS` | the cost gate: a prefix shorter than this is not published (the transfer would cost more than the read it saves) | 8192 |
+| `STRATA_LMCACHE_HEAD_CHECKPOINTS` | how many of the conversation's checkpoints the *shared copy* keeps, newest first. A checkpoint's running state is ~118 MB on a large model and the engine keeps six by default, so this is most of a head's size; the older ones only serve branching inside one process, which the RAM tier covers. 0 keeps none, 64 keeps all | 1 |
 
 Two things bite when the store is not on the default ports or not on the same network:
 
@@ -185,6 +186,27 @@ A window that fits one object keeps the plain form under its own token key, beca
 dedup share a chunk between two conversations with the same prefix. The head's envelope also carries the per-window
 layout (0 = a plain object, n = n parts), so a reader never has to probe: it reads the head, then exactly the objects the
 table names.
+
+**What a head costs, and how to shrink it.** A head is the live running state plus one state per checkpoint it carries.
+The engine keeps six checkpoints by default (`--prompt-cache 6`, ~118 MB each on Qwen3.8-Flash-Next), so a long
+conversation's head reaches 500-800 MB and is rewritten on every turn. The store is given the live state and the newest
+checkpoints only (`STRATA_LMCACHE_HEAD_CHECKPOINTS`), because a reader on another instance resumes a *prefix* - an older
+branch point is of little use there, and the local RAM tier still has all of them. On the conversation that produced the
+563 MB in the field (a ~111 MB live state plus four checkpoints of ~113 MB):
+
+| setting | head published per turn | share of the old |
+|---|---|---|
+| 64 (keep all, the behaviour before this setting) | 563 MB | 100% |
+| **1 (default)** | **224 MB** | 40% |
+| 0 | 111 MB | 20% |
+
+The tier prints what it actually measured on the first head that takes more than one object, and says how many
+checkpoints it kept:
+
+```
+strata serve: shared cache: the head keeps the newest 1 of 5 checkpoints (...); the store gains the reused prefix, not every branch point
+strata serve: shared cache: the head is 224.0 MiB (the live running state plus the checkpoints kept), in 148 object(s) of 1589248 bytes
+```
 
 `bytes_per_token` should be the model's real K/V size per token. Setting it too low still works - every record is simply
 cut into more objects - but each window then costs several round trips instead of one, so the tier prints the value it

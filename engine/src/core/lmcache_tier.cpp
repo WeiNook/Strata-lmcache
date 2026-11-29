@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +59,10 @@ LmcacheSettings lmcache_settings() {
     // The state's size per token fixes the object shape, and both ends must agree on it: it is the namespace's
     // geometry, so it is a setting rather than something derived per session.
     s.bytes_per_token = env_int("STRATA_LMCACHE_BYTES_PER_TOKEN", 19531, 16, int64_t(1) << 24);
+    // The head's size is the live running state plus one per checkpoint it carries, and the engine keeps six by default
+    // (~118 MB each on a large model): 700 MB rewritten on every turn.  The shared copy needs the live state; a reader
+    // on another instance can branch from the newest checkpoint at best.
+    s.head_checkpoints = env_int("STRATA_LMCACHE_HEAD_CHECKPOINTS", 1, 0, 64);
     // below 256 tokens there is no chunk to store, and a transfer of a few MB never pays for itself
     s.min_tokens = env_int("STRATA_LMCACHE_MIN_TOKENS", 8192, 256, int64_t(1) << 22);
     s.replace_ram = env_int("STRATA_LMCACHE_REPLACE_RAM", 0, 0, 1) != 0;
@@ -269,6 +274,16 @@ bool put_body(LmcacheStore& store, const std::string& body, const std::vector<in
               int64_t end, int64_t chunk, int kind, const std::vector<uint8_t>& layout, const char* salt,
               std::string& why, int64_t& parts) {
     const size_t object = store.object_bytes();
+    if (kind == 1 && body.size() > object) {
+        // The head's size is what a turn costs to publish, and it is dominated by the running state of the checkpoints
+        // it carries; say it once so an operator can tie the number to STRATA_LMCACHE_HEAD_CHECKPOINTS.
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true))
+            std::fprintf(stderr, "strata serve: shared cache: the head is %.1f MiB (the live running state plus the "
+                                 "checkpoints kept), in %lld object(s) of %zu bytes\n",
+                         double(body.size()) / (1024.0 * 1024.0),
+                         (long long) parts_needed(body.size(), object, kEnvelopeHeader + layout.size()), object);
+    }
     if (kind == 0 && body.size() <= object) {
         parts = 0;
         return store.put_object(tokens, start, end, body.data(), body.size(), why, salt);
@@ -501,6 +516,23 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
             k.pooled = ConversationBuffer{};
             k.cells = 0;
             k.pooled_rows = 0;
+        }
+        // The running state is what a head costs: ~118 MB for the live one plus ~118 MB per checkpoint, six by default.
+        // The shared copy needs the live state (a conversation cannot be continued without it) and the newest
+        // checkpoints; the older ones serve branching inside one process, which the RAM tier already covers.  Trimming
+        // them changes nothing about the reused prefix - only which branch points the store offers.
+        const int64_t keep = std::clamp<int64_t>(settings_.head_checkpoints, 0, 64);
+        if (int64_t(head.checkpoints.size()) > keep) {
+            const size_t drop = head.checkpoints.size() - size_t(keep);
+            if (!noted_head_) {
+                noted_head_ = true;
+                std::fprintf(stderr,
+                             "strata serve: shared cache: the head keeps the newest %lld of %lld checkpoints "
+                             "(STRATA_LMCACHE_HEAD_CHECKPOINTS=0 keeps none, 64 keeps all); the store gains the reused "
+                             "prefix, not every branch point\n",
+                             (long long) keep, (long long) head.checkpoints.size());
+            }
+            head.checkpoints.erase(head.checkpoints.begin(), head.checkpoints.begin() + (std::ptrdiff_t) drop);
         }
         head.live.ids = image.live.ids;
         head.live.ids.resize(size_t(total * chunk));   // what this publish covers, whole windows only

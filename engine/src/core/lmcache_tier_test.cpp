@@ -412,6 +412,7 @@ LmcacheSettings test_settings() {
     s.model = "test-model";
     s.bytes_per_token = per_token();   // a 67 KB object by default; STRATA_LC_TEST_PER_TOKEN makes it production-sized
     s.min_tokens = 512;
+    s.head_checkpoints = 64;   // keep every checkpoint here; the trimming has its own cases
     return s;
 }
 
@@ -823,9 +824,6 @@ void a_long_file_prefix_is_shared_by_two_questions() {
 
 
 
-// A conversation's head carries the running state of every checkpoint it holds, so it grows with the conversation - a
-// deployment saw 563 MB.  The store's object is `chunk * bytes_per_token` (1.5 MB there), so the head has to be split:
-// envelope plus slices, each object of its own, under part keys.
 void make_heavy(Session& s, size_t state_bytes, size_t checkpoints) {
     s.image.live.gdn.assign(state_bytes / 3, 0x11);
     s.image.live.ple.assign(state_bytes / 3, 0x22);
@@ -839,6 +837,75 @@ void make_heavy(Session& s, size_t state_bytes, size_t checkpoints) {
     }
 }
 
+// The head's size is the running state of the live conversation plus one per checkpoint it carries, and the engine keeps
+// six by default (~118 MB each on a large model).  The shared copy keeps the newest ones only: a reader on another
+// instance resumes a prefix, so an older branch point is of little use, and dropping it is what keeps a turn's transfer
+// bounded.
+void the_head_keeps_only_the_newest_checkpoints() {
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
+    FakeStore* raw = store.get();
+    LmcacheTier tier(test_settings(), std::move(store));
+    const SessionFileIdentity id{0x0a0a0a0a0b0b0b0b0ull, 0x0c0c0c0c0d0d0d0dull};
+    std::string why;
+
+    Session s = make_session(1024);
+    make_heavy(s, per_token() * 256 * 2, 4);   // four checkpoints, each as big as a window
+    const size_t full = s.image.checkpoints.size();
+    check(full == 5, "the fixture holds five checkpoints (its own plus four)");
+
+    LmcacheSettings all = test_settings();      // 64: everything
+    LmcacheSettings one = test_settings();
+    one.head_checkpoints = 1;
+    LmcacheTier keep_all(all, std::make_unique<FakeStore>(per_token() + 64));
+    LmcacheTier keep_one(one, std::make_unique<FakeStore>(per_token() + 64));
+
+    check(keep_all.publish(s.image, s.kv, s.tokens, id, why), "with every checkpoint it publishes");
+    const int64_t all_ms = keep_all.stats().last_ms;
+    (void) all_ms;
+    check(keep_one.publish(s.image, s.kv, s.tokens, id, why), "with one it publishes too");
+
+    SavedConversation back;
+    check(keep_one.restore(s.tokens, id, back, {}, why), "and restores");
+    check(back.checkpoints.size() == 1, "the restored conversation carries the one checkpoint that was published");
+    check(back.checkpoints[0].gdn == s.image.checkpoints.back().gdn, "and it is the newest, not the oldest");
+    check(back.live.ids == s.image.live.ids && back.live.gdn == s.image.live.gdn,
+          "the live state is untouched by the trimming");
+
+    // Fewer objects reached the store: the head is that much smaller.
+    auto one_store = std::make_unique<FakeStore>(per_token() + 64);
+    FakeStore* one_raw = one_store.get();
+    LmcacheTier measured(one, std::move(one_store));
+    check(measured.publish(s.image, s.kv, s.tokens, id, why), "the same state publishes at one checkpoint");
+    auto all_store = std::make_unique<FakeStore>(per_token() + 64);
+    FakeStore* all_raw = all_store.get();
+    LmcacheTier measured_all(all, std::move(all_store));
+    check(measured_all.publish(s.image, s.kv, s.tokens, id, why), "and at all of them");
+    check(one_raw->objects.size() < all_raw->objects.size(), "the trimmed head takes fewer objects");
+    (void) raw;
+}
+
+void a_head_can_keep_no_checkpoints() {
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
+    LmcacheTier tier(test_settings(), std::move(store));
+    LmcacheSettings none = test_settings();
+    none.head_checkpoints = 0;
+    LmcacheTier bare(none, std::make_unique<FakeStore>(per_token() + 64));
+    const SessionFileIdentity id{0x1a1a1a1a1b1b1b1bull, 0x1c1c1c1c1d1d1d1dull};
+    std::string why;
+
+    Session s = make_session(1024);
+    make_heavy(s, per_token() * 256, 2);
+    check(bare.publish(s.image, s.kv, s.tokens, id, why), "a head with no checkpoints publishes");
+    SavedConversation back;
+    check(bare.restore(s.tokens, id, back, {}, why), "and restores");
+    check(back.checkpoints.empty(), "with none of them");
+    check(back.live.ids == s.image.live.ids, "but the conversation's own tokens");
+    check(buffer_equals(back.kv[1].v, s.parts[1][1]), "and its K/V, both layers");
+}
+
+// A conversation's head carries the running state of every checkpoint it holds, so it grows with the conversation - a
+// deployment saw 563 MB.  The store's object is `chunk * bytes_per_token` (1.5 MB there), so the head has to be split:
+// envelope plus slices, each object of its own, under part keys.
 void a_head_larger_than_one_object_is_split() {
     auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
@@ -1396,6 +1463,8 @@ int main(int argc, char** argv) {
     a_picture_inside_the_prefix_gates_the_match();
     a_long_file_prefix_is_shared_by_two_questions();
     a_state_the_caller_already_beats_is_not_transferred();
+    the_head_keeps_only_the_newest_checkpoints();
+    a_head_can_keep_no_checkpoints();
     a_head_larger_than_one_object_is_split();
     a_window_larger_than_one_object_is_split();
     the_image_form_the_engine_publishes();

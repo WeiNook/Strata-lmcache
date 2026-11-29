@@ -42,6 +42,10 @@ struct LmcacheSettings {
     std::string http;               // STRATA_LMCACHE_HTTP:   http://host:8080 - the report plane (empty: off)
     std::string model;              // STRATA_LMCACHE_NAMESPACE: the name this engine registers under (empty: from the model)
     int64_t bytes_per_token = 19531;  // STRATA_LMCACHE_BYTES_PER_TOKEN: the state's size per token, fixed per namespace
+    // A checkpoint's running state is ~118 MB on a large model and the engine keeps six by default, so the checkpoints
+    // are most of a head's size - and an older branch point is of little use to a reader that only ever resumes a
+    // prefix.
+    int64_t head_checkpoints = 1;     // STRATA_LMCACHE_HEAD_CHECKPOINTS: checkpoints the shared head keeps (0 = none, 64 = all)
     int64_t min_tokens = 8192;      // STRATA_LMCACHE_MIN_TOKENS: shorter prefixes are not worth a transfer
     // STRATA_LMCACHE_REPLACE_RAM: the store takes the place of the in-process conversation cache.  A finished
     // conversation is published and NOT kept in this process's RAM, so several engines on one host stop each holding
@@ -124,6 +128,7 @@ private:
     void remember_published(const std::vector<int32_t>& tokens, int64_t windows, int64_t chunk,
                             const std::vector<uint8_t>& layout);
     std::vector<Published> published_;   // the conversations in flight, least recently published first
+    bool noted_head_ = false;            // the checkpoint-trim notice is printed once per process
 
     LmcacheSettings settings_;
     std::unique_ptr<LmcacheStore> store_;

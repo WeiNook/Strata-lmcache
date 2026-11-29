@@ -9,7 +9,7 @@ build/cpu-check/lmcache_tier_test                          # offline: the in-mem
 build/cpu-check/lmcache_tier_test tcp://127.0.0.1:5555      # and the whole thing again, against a real store
 ```
 
-28 cases, 218 assertion sites (18 of them in the `live` section below).  The binary
+30 cases, 233 assertion sites (18 of them in the `live` section below).  The binary
 reports the assertions it executed per run; the count here is the call sites in the source (a loop runs its
 site once per iteration).
 
@@ -32,7 +32,9 @@ site once per iteration).
 | `a_picture_is_never_served_for_another_picture` | A picture is a run of placeholder tokens: two users who send the same words with different screenshots produce the SAME token ids and DIFFERENT K/V.  One key cannot hold both (the store keeps the first object it was given), so the second conversation's state is simply not stored - and every reader must then refuse it.  That refusal is the caller's check (conversation_prefix: same pictures, same steering), which this exercises end to end. | 9 |
 | `a_picture_inside_the_prefix_gates_the_match` | The stored prefix cuts at a whole chunk, so a picture before that cut is part of the state and one after it is not: the caller's own check (conversation_prefix, which this exercises) must follow the same line. | 7 |
 | `a_long_file_prefix_is_shared_by_two_questions` | An agent pastes the same long file twice with two different questions.  The file's windows are the same objects, so the second question must restore them instead of reading the file again - and never send them a second time. | 8 |
-| `a_head_larger_than_one_object_is_split` | - | 8 |
+| `the_head_keeps_only_the_newest_checkpoints` | The head's size is the running state of the live conversation plus one per checkpoint it carries, and the engine keeps six by default (~118 MB each on a large model).  The shared copy keeps the newest ones only: a reader on another instance resumes a prefix, so an older branch point is of little use, and dropping it is what keeps a turn's transfer bounded. | 10 |
+| `a_head_can_keep_no_checkpoints` | - | 5 |
+| `a_head_larger_than_one_object_is_split` | A conversation's head carries the running state of every checkpoint it holds, so it grows with the conversation - a deployment saw 563 MB.  The store's object is `chunk * bytes_per_token` (1.5 MB there), so the head has to be split: envelope plus slices, each object of its own, under part keys. | 8 |
 | `a_window_larger_than_one_object_is_split` | The same for a window: `bytes_per_token` set below the model's real K/V size makes a 256-token record larger than one object, and that must work (more round trips) rather than fail the publish. | 9 |
 | `the_image_form_the_engine_publishes` | The form the writer really publishes: the K/V already inside the image, cut by chunk_extract. | 8 |
 | `a_missing_window_refuses_the_whole_chain` | One window lost (the store evicted it, or the publish was cut short) makes the chain unusable: the state's running arrays belong to the whole conversation, so a shorter prefix assembled from the rest would be wrong. | 5 |
