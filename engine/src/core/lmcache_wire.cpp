@@ -10,6 +10,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -263,8 +264,36 @@ bool Dealer::connect(const std::string& endpoint, std::string& why) {
     for (addrinfo* ai = res; ai; ai = ai->ai_next) {
         const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) { last = std::strerror(errno); continue; }
-        if (::connect(fd, ai->ai_addr, ai->ai_addrlen) != 0) {
-            last = std::strerror(errno);
+        // A port a firewall drops, or a host that is not there, must not hang on the kernel's SYN retries (about two
+        // minutes on Linux) before the request it belongs to can go on: two seconds is the budget.
+        bool connected = false;
+        {
+            const int flags = ::fcntl(fd, F_GETFL, 0);
+            if (flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+                if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+                    connected = true;
+                } else if (errno == EINPROGRESS) {
+                    pollfd pfd{fd, POLLOUT, 0};
+                    if (::poll(&pfd, 1, 2000) == 1) {
+                        int err = 0;
+                        socklen_t len = sizeof err;
+                        connected = ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+                        if (!connected) last = std::strerror(err);
+                    } else {
+                        last = "timed out connecting";
+                    }
+                } else {
+                    last = std::strerror(errno);
+                }
+                ::fcntl(fd, F_SETFL, flags);
+            } else if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+                connected = true;   // no way to bound it on this descriptor, so take the blocking path
+            } else {
+                last = std::strerror(errno);
+            }
+        }
+        if (!connected) {
+            if (last.empty()) last = std::strerror(errno);
             ::close(fd);
             continue;
         }
@@ -328,7 +357,7 @@ bool Dealer::handshake(std::string& why) {
     if (!write_all(hello, sizeof hello, why)) return false;
 
     uint8_t theirs[64] = {};
-    if (!read_exact(theirs, sizeof theirs, 10000, why)) return false;
+    if (!read_exact(theirs, sizeof theirs, 1500, why)) return false;
     if (theirs[0] != 0xff || theirs[9] != 0x7f) { why = "the peer is not ZMTP"; return false; }
     if (theirs[10] < 3) { why = "the peer speaks ZMTP " + std::to_string(int(theirs[10])) + ", need 3"; return false; }
 
@@ -353,18 +382,18 @@ bool Dealer::handshake(std::string& why) {
     // the peer's READY (a socket that rejects us sends ERROR instead)
     for (;;) {
         uint8_t head[9] = {};
-        if (!read_exact(head, 1, 10000, why)) return false;
+        if (!read_exact(head, 1, 1500, why)) return false;
         if ((head[0] & kFlagCommand) == 0) { why = "expected a ZMTP command, got a message"; return false; }
         size_t size = 0;
         if (head[0] & kFlagLong) {
-            if (!read_exact(head + 1, 8, 10000, why)) return false;
+            if (!read_exact(head + 1, 8, 1500, why)) return false;
             size = size_t(get_be64(head + 1));
         } else {
-            if (!read_exact(head + 1, 1, 10000, why)) return false;
+            if (!read_exact(head + 1, 1, 1500, why)) return false;
             size = head[1];
         }
         std::string body_bytes(size, '\0');
-        if (size && !read_exact(body_bytes.data(), size, 10000, why)) return false;
+        if (size && !read_exact(body_bytes.data(), size, 1500, why)) return false;
         if (body_bytes.size() < 6) { why = "short ZMTP command"; return false; }
         const std::string name = body_bytes.substr(1, size_t(uint8_t(body_bytes[0])));
         if (name == "READY") return true;

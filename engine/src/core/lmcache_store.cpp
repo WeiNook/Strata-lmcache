@@ -38,6 +38,16 @@ public:
 
     bool open(std::string& why) override {
         if (open_) return true;
+        // A store that has just failed is not tried again on every call.  A wedged one (its ZMQ plane still accepts
+        // connections, its dispatcher does not answer - LMCache 0.5.7 does this after an internal error) would
+        // otherwise cost every request the handshake's whole budget, again and again, while the monitor's HTTP
+        // /status keeps saying the store is healthy.  Thirty seconds notices a restart and recovers by itself.
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_try_) {
+            why = "the store is not answering; it is tried again in " +
+                  std::to_string(std::chrono::duration_cast<std::chrono::seconds>(next_try_ - now).count() + 1) + " s";
+            return false;
+        }
         if (opening_) return false;   // never re-enter the handshake from inside a call
         opening_ = true;
         struct Guard {
@@ -46,11 +56,15 @@ public:
         } guard{opening_};
         if (!dealer_.connect(endpoint_, why)) {
             error_ = why;
+            next_try_ = now + std::chrono::seconds(30);
             return false;
         }
-        // the server's chunk size must be the one the objects are shaped for
+        // the server's chunk size must be the one the objects are shaped for.  An answer is required: a socket that
+        // completes the ZMTP handshake and then says nothing is a store whose dispatcher is gone, and continuing to
+        // register over it is what turned one dead store into half a minute per request.
         msgpack::Value reply;
-        if (rpc_.call(Op::get_chunk_size, {}, reply, why, 4000)) {
+        if (!rpc_.call(Op::get_chunk_size, {}, reply, why, 1500)) return lost("the store did not answer", why);
+        {
             int64_t chunk = 0;
             if (reply.as_int(chunk) && chunk != kChunkTokens) {
                 why = "the store's chunk size is " + std::to_string(chunk) + ", this engine writes " +
@@ -69,12 +83,9 @@ public:
         spec.num_physical_slots = kChunkTokens;
         msgpack::Writer w = spec.encode();
         std::vector<std::string> args{std::string(w.bytes().begin(), w.bytes().end())};
-        if (!rpc_.call(Op::register_context, args, reply, why, 6000)) {
-            dealer_.close();
-            error_ = why;
-            return false;
-        }
+        if (!rpc_.call(Op::register_context, args, reply, why, 1500)) return lost("the store did not answer", why);
         open_ = true;
+        next_try_ = {};
         error_.clear();
         return true;
     }
@@ -240,8 +251,9 @@ private:
     bool lost(const char* what, std::string& why) {
         dealer_.close();
         open_ = false;
+        next_try_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         if (why.empty()) why = what;
-        why += " (the connection was dropped)";
+        why += " (the connection was dropped; the store is tried again in 30 s)";
         error_ = why;
         return false;
     }
@@ -269,6 +281,7 @@ private:
     int64_t per_token_;
     int64_t instance_;
     mutable uint64_t next_request_ = 1;   // make_key's transfer id: one per put/get, never reused
+    std::chrono::steady_clock::time_point next_try_{};   // after a failure: when the store is worth another try
     Dealer dealer_;
     Rpc rpc_;
     bool open_ = false, opening_ = false;
