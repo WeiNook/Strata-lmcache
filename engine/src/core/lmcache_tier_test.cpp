@@ -282,12 +282,40 @@ struct Session {
     std::vector<int32_t> tokens;
 };
 
+//: A state whose K/V can be cut at 256 tokens: 4-cell pages, one indexer row per 4 cells, and each buffer a whole
+//: number of bytes per token - 200 bytes a token at the default, which is what test_settings() registers and what
+//: FakeStore shapes its objects to.
+//:
+//: STRATA_LC_TEST_PER_TOKEN raises that (the K/V rows grow, the scales and the pooled row keep their shape), because the
+//: object a real deployment stores is 1.5 MB (6144 bytes a token) and the store's data plane has to be exercised at that
+//: size - a 67 KB object proves nothing about it.
+constexpr int64_t kPerToken = 400;   // both layers: 2 x (32 + 32 + 4 + 4) plus the two pooled row streams (2 x 128)
+constexpr int64_t kCells = 1024;
+
+//: The K/V row bytes a token carries, per layer (k and v each).  32 at the default; STRATA_LC_TEST_PER_TOKEN makes it
+//: production-sized (6144 bytes a token on the deployment: a 1.5 MB object, 15x the default).
+size_t kv_bytes_per_token() {
+    static const size_t v = [] {
+        const char* e = std::getenv("STRATA_LC_TEST_PER_TOKEN");
+        const long long want = e ? std::atoll(e) : 0;
+        if (want < kPerToken || want > 262144) return size_t(32);
+        const long long rows = (want - 280) / 4;   // the layout's fixed part is 280 bytes a token (see per_token)
+        return size_t(rows > 0 ? rows : 1);
+    }();
+    return v;
+}
+
+//: What one token occupies in the stored layout: 4 x rows + 280 - two layers of (k + v + two scale buffers) plus the
+//: pooled stream's 128 bytes, with the spare row per chunk and the record's header inside the 280.  The registered size
+//: has to be at least this or a chunk record would not fit its object.
+int64_t per_token() { return 4 * int64_t(kv_bytes_per_token()) + 280; }
+
 // The fixture's K/V sources read the session's own buffers through a reference to it, so a Session that was moved
 // (into a vector, out of a helper) leaves them pointing at the moved-from object.  A test that keeps several sessions
 // calls this after they are in their final place.
 void rebind(Session& s) {
     s.kv.clear();
-    const int64_t cells = int64_t(s.parts.empty() ? 0 : s.parts[0][0].size() / 32);
+    const int64_t cells = int64_t(s.parts.empty() ? 0 : s.parts[0][0].size() / kv_bytes_per_token());
     for (size_t layer = 0; layer < s.parts.size(); ++layer) {
         SessionKvSource src;
         src.format = 2 + int(layer);
@@ -305,12 +333,6 @@ void rebind(Session& s) {
         s.kv.push_back(std::move(src));
     }
 }
-
-//: A state whose K/V can be cut at 256 tokens: 4-cell pages, one indexer row per 4 cells, and each buffer a whole
-//: number of bytes per token (32 + 32 + 4 + 4, plus the pooled row's 128) - 200 bytes a token, which is what
-//: test_settings() registers and what FakeStore shapes its objects to.
-constexpr int64_t kPerToken = 400;   // both layers: 2 x (32 + 32 + 4 + 4) plus the two pooled row streams (2 x 128)
-constexpr int64_t kCells = 1024;
 
 // A conversation of `ids`, with buffers derived from `seed`: two sessions of the same length and different seeds are
 // two users' conversations (different tokens, different K/V), which is what the interleaving tests need.
@@ -333,8 +355,9 @@ Session make_session_from(std::vector<int32_t> ids, size_t seed = 0) {
     const int64_t cells = ((int64_t(tokens) + 255) / 256) * 256;   // whole chunks
     s.parts.resize(2);
     for (size_t layer = 0; layer < s.parts.size(); ++layer) {
-        const std::array<size_t, 5> sizes = {size_t(cells) * 32, size_t(cells) * 32, size_t(cells) * 4,
-                                             size_t(cells) * 4, size_t(cells / 4 + 1) * 128 * sizeof(float)};
+        const std::array<size_t, 5> sizes = {size_t(cells) * kv_bytes_per_token(), size_t(cells) * kv_bytes_per_token(),
+                                             size_t(cells) * 4, size_t(cells) * 4,
+                                             size_t(cells / 4 + 1) * 128 * sizeof(float)};
         for (size_t p = 0; p < 5; ++p) s.parts[layer][p] = bytes_of(sizes[p], uint8_t(layer * 5 + p + seed * 13));
     }
     rebind(s);
@@ -387,7 +410,7 @@ LmcacheSettings test_settings() {
     s.enabled = true;
     s.rpc = "fake://store";
     s.model = "test-model";
-    s.bytes_per_token = kPerToken;   // a 67 KB object and a 256-token chunk: small enough to test fast, same shape as production
+    s.bytes_per_token = per_token();   // a 67 KB object by default; STRATA_LC_TEST_PER_TOKEN makes it production-sized
     s.min_tokens = 512;
     return s;
 }
@@ -404,7 +427,7 @@ bool publish_ok(LmcacheTier& tier, const Session& s, const SessionFileIdentity& 
 // The base promise: a conversation published to the store comes back as the same state, K/V included.
 void publish_restore_roundtrip() {
     Session s = make_session(1024);
-    LmcacheTier tier(test_settings(), std::make_unique<FakeStore>(kPerToken + 64));
+    LmcacheTier tier(test_settings(), std::make_unique<FakeStore>(per_token() + 64));
     const SessionFileIdentity id{0x1111222233334444ull, 0x5555666677778888ull};
 
     std::string why;
@@ -430,7 +453,7 @@ void publish_restore_roundtrip() {
 // A conversation only grows, so the windows an earlier publish wrote are still in the store: sending them again would
 // move the whole state on every turn.  This is the whole point of cutting it up.
 void only_new_windows_are_sent() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{0x0f0f0f0f0f0f0f0full, 0x0101010101010101ull};
@@ -460,7 +483,7 @@ void only_new_windows_are_sent() {
 // A prefix too short to pay for its own transfer is not published: below the gate nothing is written at all.
 void cost_gate_refuses_short_prefixes() {
     Session s = make_session(300);   // below the 512-token gate
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{1, 2};
@@ -475,7 +498,7 @@ void cost_gate_refuses_short_prefixes() {
 // included - probes the store, and a store that accepts a lookup without answering holds the prefill for the whole
 // lookup timeout before anything is computed (30 s, measured on the deployment this test was written for).
 void restore_gate_refuses_short_prefixes() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{13, 14};
@@ -497,7 +520,7 @@ void restore_gate_refuses_short_prefixes() {
 
 // The gate is a floor, not a fudge: one token below it the store is never asked, one token at it is.
 void restore_gate_boundary() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));   // min_tokens = 512
     const SessionFileIdentity id{15, 16};
@@ -517,7 +540,7 @@ void restore_gate_boundary() {
 // a window is recomputed, not invented.
 void prefix_is_cut_at_chunk_boundaries() {
     Session s = make_session(1000);   // 3 whole chunks of 256, 232 tokens left over
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{3, 4};
@@ -543,7 +566,7 @@ void prefix_is_cut_at_chunk_boundaries() {
 // was, and the request goes on.
 void a_store_failure_is_never_fatal() {
     Session s = make_session(1024);
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{5, 6};
@@ -570,7 +593,7 @@ void a_store_failure_is_never_fatal() {
 // Nothing stored is a miss (a probe, no hit, no failure) - the shape the engine's counters depend on.
 void a_miss_is_not_an_error() {
     Session s = make_session(1024);
-    LmcacheTier tier(test_settings(), std::make_unique<FakeStore>(kPerToken + 64));
+    LmcacheTier tier(test_settings(), std::make_unique<FakeStore>(per_token() + 64));
     const SessionFileIdentity id{7, 8};
     SavedConversation out;
     std::string why;
@@ -582,7 +605,7 @@ void a_miss_is_not_an_error() {
 // A session saved under another model or engine configuration is refused before any of its payload is parsed.
 void another_identity_is_refused() {
     Session s = make_session(1024);
-    LmcacheTier tier(test_settings(), std::make_unique<FakeStore>(kPerToken + 64));
+    LmcacheTier tier(test_settings(), std::make_unique<FakeStore>(per_token() + 64));
     const SessionFileIdentity id{9, 10};
     std::string why;
     check(tier.publish(s.image, s.kv, s.tokens, id, why), "publish under one identity");
@@ -598,7 +621,7 @@ void another_identity_is_refused() {
 // behaves exactly as before this feature.
 void disabled_tier_does_nothing() {
     LmcacheSettings off;   // enabled = false
-    LmcacheTier tier(off, std::make_unique<FakeStore>(kPerToken + 64));
+    LmcacheTier tier(off, std::make_unique<FakeStore>(per_token() + 64));
     Session s = make_session(4096);
     const SessionFileIdentity id{11, 12};
     std::string why;
@@ -616,7 +639,7 @@ bool same_bytes(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) { 
 // person's chat.  Their publishes interleave turn by turn, and every turn must read back its OWN state - a shared tier
 // that mixed two conversations up would be worse than no tier at all.
 void users_interleave_on_one_engine() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{21, 22};
@@ -660,7 +683,7 @@ void users_interleave_on_one_engine() {
 // The deployment runs four engines against one store, and a turn does not come back to the engine that computed it:
 // that is the whole point.  Every publish lands on one instance and every read is made on the other.
 void two_instances_serve_their_own_users() {
-    auto backend = std::make_shared<FakeStore>(kPerToken + 64);
+    auto backend = std::make_shared<FakeStore>(per_token() + 64);
     LmcacheTier a(test_settings(), std::make_unique<ProxyStore>(backend));
     LmcacheTier b(test_settings(), std::make_unique<ProxyStore>(backend));
     const SessionFileIdentity id{31, 32};
@@ -699,7 +722,7 @@ void two_instances_serve_their_own_users() {
 // second conversation's state is simply not stored - and every reader must then refuse it.  That refusal is the
 // caller's check (conversation_prefix: same pictures, same steering), which this exercises end to end.
 void a_picture_is_never_served_for_another_picture() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{41, 42};
@@ -737,7 +760,7 @@ void a_picture_is_never_served_for_another_picture() {
 void a_picture_inside_the_prefix_gates_the_match() {
     Session s = make_session(1200, 3);   // 4 windows stored: the state covers 1024 tokens
     s.image.live.imgs = {{3, 0x1111ull}, {900, 0x2222ull}, {1100, 0x3333ull}};
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{43, 44};
     std::string why;
@@ -778,7 +801,7 @@ void a_long_file_prefix_is_shared_by_two_questions() {
     rebind(a);
     rebind(b);
 
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{45, 46};
@@ -808,7 +831,7 @@ SavedConversation image_with_kv(const Session& s) {
     image.kv.resize(s.parts.size());
     for (size_t layer = 0; layer < s.parts.size(); ++layer) {
         ConversationKv& k = image.kv[layer];
-        const int64_t cells = int64_t(s.parts[layer][0].size() / 32);
+        const int64_t cells = int64_t(s.parts[layer][0].size() / kv_bytes_per_token());
         k.format = 2 + int(layer);
         k.cells = cells;
         k.heads = 2;
@@ -831,7 +854,7 @@ SavedConversation image_with_kv(const Session& s) {
 
 // The form the writer really publishes: the K/V already inside the image, cut by chunk_extract.
 void the_image_form_the_engine_publishes() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{71, 72};
@@ -856,7 +879,7 @@ void the_image_form_the_engine_publishes() {
 // One window lost (the store evicted it, or the publish was cut short) makes the chain unusable: the state's running
 // arrays belong to the whole conversation, so a shorter prefix assembled from the rest would be wrong.
 void a_missing_window_refuses_the_whole_chain() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{73, 74};
@@ -879,7 +902,7 @@ void a_missing_window_refuses_the_whole_chain() {
 // torn write, a reused key from another tool, a truncated object - all of them end as "not restored", never as a state
 // the engine would continue from.
 void a_corrupt_object_in_the_store_is_refused() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{83, 84};
@@ -908,7 +931,7 @@ void a_corrupt_object_in_the_store_is_refused() {
 
 // The store was down and comes back: the next call reconnects instead of staying broken for the process's life.
 void a_store_that_comes_back_is_used_again() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{75, 76};
@@ -928,7 +951,7 @@ void a_store_that_comes_back_is_used_again() {
 // A client that rewinds history (an edited turn, a compacted conversation) asks for a SHORTER prefix than the last
 // publish: the windows the store holds beyond it are not this conversation's any more, so they are written again.
 void a_rewound_conversation_is_published_again() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{77, 78};
@@ -947,7 +970,7 @@ void a_rewound_conversation_is_published_again() {
 // A layer split (several cards, one image per stage) cannot be cut into windows: the shared tier stays out of it, and
 // says so instead of writing something a reader could not use.
 void a_layer_split_state_is_not_published() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{79, 80};
@@ -964,7 +987,7 @@ void a_layer_split_state_is_not_published() {
 // The engine refuses a read its RAM preflight cannot afford before anything is parsed; the tier must pass that through
 // without touching the caller's image.
 void a_read_the_ram_preflight_refuses_leaves_the_caller_alone() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{81, 82};
@@ -986,7 +1009,7 @@ void a_read_the_ram_preflight_refuses_leaves_the_caller_alone() {
 // prefix wins" (generate.cpp: the store is only used when it beats `resume`, the batch slot and the parked
 // conversation), and a turn the RAM tier wins must not pay for the store's state: the head alone says how long it is.
 void the_longer_of_the_ram_tier_and_the_store_wins() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{53, 54};
@@ -1032,7 +1055,7 @@ void the_longer_of_the_ram_tier_and_the_store_wins() {
 
 // The same rule, at the tier's own boundary: a state no longer than the caller's prefix is refused after its head.
 void a_state_the_caller_already_beats_is_not_transferred() {
-    auto store = std::make_unique<FakeStore>(kPerToken + 64);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
     FakeStore* raw = store.get();
     LmcacheTier tier(test_settings(), std::move(store));
     const SessionFileIdentity id{51, 52};
@@ -1055,7 +1078,7 @@ int live(const std::string& endpoint) {
     LmcacheSettings s = test_settings();
     s.rpc = endpoint;
     s.model = "strata/tier-selftest";
-    s.bytes_per_token = kPerToken;   // the fixture's shape, so one window is one object
+    s.bytes_per_token = per_token();   // the fixture's shape, so one window is one object
     s.min_tokens = 256;
     LmcacheTier tier(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, 9911));
 
