@@ -9,7 +9,7 @@ build/cpu-check/lmcache_tier_test                          # offline: the in-mem
 build/cpu-check/lmcache_tier_test tcp://127.0.0.1:5555      # and the whole thing again, against a real store
 ```
 
-30 cases, 233 assertion sites (18 of them in the `live` section below).  The binary
+31 cases, 239 assertion sites (18 of them in the `live` section below).  The binary
 reports the assertions it executed per run; the count here is the call sites in the source (a loop runs its
 site once per iteration).
 
@@ -36,6 +36,7 @@ site once per iteration).
 | `a_head_can_keep_no_checkpoints` | - | 5 |
 | `a_head_larger_than_one_object_is_split` | A conversation's head carries the running state of every checkpoint it holds, so it grows with the conversation - a deployment saw 563 MB.  The store's object is `chunk * bytes_per_token` (1.5 MB there), so the head has to be split: envelope plus slices, each object of its own, under part keys. | 8 |
 | `a_window_larger_than_one_object_is_split` | The same for a window: `bytes_per_token` set below the model's real K/V size makes a 256-token record larger than one object, and that must work (more round trips) rather than fail the publish. | 9 |
+| `a_refused_state_costs_one_object` | "The RAM tier wins" has to be cheap to find out.  The head is 112 MB on a large model, so asking it for its length used to cost a full transfer; the length travels in the record's envelope, so one object answers. | 6 |
 | `the_image_form_the_engine_publishes` | The form the writer really publishes: the K/V already inside the image, cut by chunk_extract. | 8 |
 | `a_missing_window_refuses_the_whole_chain` | One window lost (the store evicted it, or the publish was cut short) makes the chain unusable: the state's running arrays belong to the whole conversation, so a shorter prefix assembled from the rest would be wrong. | 5 |
 | `a_corrupt_object_in_the_store_is_refused` | What the store hands back is never trusted: every record carries its own hash and the session format's checks.  A torn write, a reused key from another tool, a truncated object - all of them end as "not restored", never as a state the engine would continue from. | 7 |

@@ -13974,15 +13974,25 @@ int main(int argc, char** argv) {
                     const size_t captured = image.bytes();
                     const size_t tokens = src.ids.size();
                     const auto t1 = Clock::now();
+                    bool kept = false;
                     if (conversations.enabled() && conversations.wants((int64_t) tokens)) {
                         strata::core::SavedConversation keep = image;   // the RAM tier's copy; the store takes the original
-                        (void) conversations.put(std::move(keep));
+                        kept = conversations.put(std::move(keep), held);
                     }
                     share_writer->push(std::move(image));
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+                    if (conversations.enabled()) {
+                        // The same line the plain park prints: the Monitor's Conversation cache card is built from it
+                        // (serve/server.py parses "parked=<n> bytes=<b>" out of stderr), so without it the card showed
+                        // 0.0 GB of RAM and 0 parked while the tier really held the conversation.
+                        std::fprintf(stderr,
+                                     "strata serve: conversation cache: %s %zu tokens (published to the store) in %.1f ms; "
+                                     "parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=0\n",
+                                     kept ? "parked" : "skipped", tokens, ms, conversations.size(), conversations.bytes(),
+                                     conversations.evictions(), captured);
+                    }
                     std::fprintf(stderr, "strata serve: shared cache: handed %zu tokens (%zu MiB) to the store%s in %.1f ms\n",
-                                 tokens, captured >> 20,
-                                 conversations.enabled() ? " and kept in the RAM tier" : "",
-                                 std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
+                                 tokens, captured >> 20, kept ? " and kept in the RAM tier" : "", ms);
                     return true;
                 }
                 auto mem_after = strata::core::sample_host_memory();

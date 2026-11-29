@@ -965,6 +965,30 @@ void a_window_larger_than_one_object_is_split() {
     check(buffer_equals(back.kv[0].k, grown.parts[0][0]), "with the earlier windows intact");
 }
 
+// "The RAM tier wins" has to be cheap to find out.  The head is 112 MB on a large model, so asking it for its length
+// used to cost a full transfer; the length travels in the record's envelope, so one object answers.
+void a_refused_state_costs_one_object() {
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
+    FakeStore* raw = store.get();
+    const size_t object = raw->object_bytes();
+    LmcacheTier tier(test_settings(), std::move(store));
+    const SessionFileIdentity id{0x2a2a2a2a3b3b3b3bull, 0x4c4c4c4c5d5d5d5dull};
+    std::string why;
+
+    Session s = make_session(1024);
+    make_heavy(s, object * 6, 1);   // the head is several objects long
+    check(publish_ok(tier, s, id, "a head of several objects", why), "a multi-object head publishes");
+    const int at_publish = raw->puts;
+    check(at_publish > 1 + 4, "which took more than one object");
+
+    const int before = raw->gets;
+    SavedConversation back;
+    check(!tier.restore(s.tokens, id, 1024, back, {}, why), "a state as long as the caller's is refused");
+    check(raw->gets - before == 1, "after ONE object: the length is in its envelope, not at the end of the state");
+    check(why.find("one object read") != std::string::npos, "and the reason says what it cost");
+    check(tier.stats().restored == 0 && back.live.ids.empty(), "nothing was restored");
+}
+
 // The engine's writer publishes an image that ALREADY carries its K/V, so the tier cuts it with chunk_extract (a copy
 // out of the image's buffers).  Every other test here publishes the source form, which the engine only uses when the
 // K/V is pulled from its layers as it goes - two different cuts, and the one the deployment takes was untested.
@@ -1463,6 +1487,7 @@ int main(int argc, char** argv) {
     a_picture_inside_the_prefix_gates_the_match();
     a_long_file_prefix_is_shared_by_two_questions();
     a_state_the_caller_already_beats_is_not_transferred();
+    a_refused_state_costs_one_object();
     the_head_keeps_only_the_newest_checkpoints();
     a_head_can_keep_no_checkpoints();
     a_head_larger_than_one_object_is_split();

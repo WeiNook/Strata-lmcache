@@ -208,6 +208,26 @@ strata serve: shared cache: the head keeps the newest 1 of 5 checkpoints (...); 
 strata serve: shared cache: the head is 224.0 MiB (the live running state plus the checkpoints kept), in 148 object(s) of 1589248 bytes
 ```
 
+**What it costs over a long conversation.** The head is the model's running state (`gdn`/`ple`/`tails` for every layer),
+~112 MB on Qwen3.8-Flash-Next, and it is the same size at 2 K tokens and at 200 K - so a hundred-turn agent conversation
+writes ~11 GB of heads over its life. A conversation only moves forward, so a head is useless the moment a longer one
+exists: nothing will ever read it again. Three things keep that bounded:
+
+* `STRATA_LMCACHE_HEAD_CHECKPOINTS=0` - the head is the live state only (112 MB against 225 MB with one checkpoint);
+* the store's LRU drops them first, because they are the objects nothing ever reads - so a size that fits the working set
+  (`--l1-size-gb 16-32`) is enough, and the windows of the live conversations survive;
+* `--l1-write-ttl-seconds 900` removes a head that nobody read within 15 minutes even when the store is not full.
+
+They cannot be deleted by the engine: the data plane the engine speaks (register, prepare/commit store, lookup,
+prepare/commit retrieve) has no delete, and LMCache keeps the first object it was given for a key. Deleting the
+superseded head after writing the new one is the clean fix and it needs the store's HTTP API
+(`storage_manager.delete_l1_keys`, not on this plane), which the engine does not speak today.
+
+**"The RAM tier wins" costs one object, not one head.** The head's envelope carries the length the record covers, so a
+reader that only needs to know whether the store is longer than what it already holds reads the head's **first object**
+(5 MB here) and stops - it never transfers the 112 MB. Every same-instance turn that the parked conversation already
+serves therefore pays one object instead of a whole head.
+
 `bytes_per_token` should be the model's real K/V size per token. Setting it too low still works - every record is simply
 cut into more objects - but each window then costs several round trips instead of one, so the tier prints the value it
 measured when that happens:
