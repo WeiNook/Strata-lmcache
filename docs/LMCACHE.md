@@ -163,18 +163,37 @@ window i   key = (namespace, tokens[0:(i+1)*256), [i*256, (i+1)*256))  -> the K/
 store's `hidden_dim_size` with `dtype_str=uint8` and `use_mla=true`. LMCache validates every object against that shape,
 so a truncated or foreign payload is rejected by the store rather than restored as garbage.
 
-The layout follows from three rules of the store, each of which was found the hard way:
+The layout follows from four rules of the store, each of which was found the hard way:
 
-* **One record is one object.** A key's token range is resolved into one object per chunk and the commit must carry
-  exactly that many tensors, so a record may never span two chunks. This is why the head is a separate small record and
+* **One record is one chunk of one key.** A key's token range is resolved into one object per chunk and the commit must
+  carry exactly that many tensors, so a record may never span two chunks. This is why the head is a separate record and
   not a prefix of the state.
+* **An object has a fixed size**, `chunk * bytes_per_token`. A record longer than that is written as several objects: an
+  envelope (how long the stream is, how many objects it took, and the conversation's per-window layout) followed by
+  slices, each object under its own part key. The head always takes this form, because its size is unbounded - it carries
+  the running state of every checkpoint the conversation holds, which on a large model with many turns reaches hundreds
+  of MB (563 MB was seen in the field, against a 1.5 MB object).
 * **The first write wins.** The store never replaces an object it already has, so a key that does not change holds the
   first bytes ever written for it. The head is therefore keyed by the length it covers (a longer turn writes another
   head) and the windows are written once, by the first publish that reaches them.
 * **Two records may not share a range.** The store does not reliably separate two records over the same `[start, end)`
-  by `cache_salt` (two records over `[0, 256)` came back as each other on 0.5.7), so the head gets its own key stream -
-  the first chunk with its opening tokens replaced by a digest of the length and of the whole prefix - and no prompt can
-  ever produce it.
+  by `cache_salt` (two records over `[0, 256)` came back as each other on 0.5.7), so the head and every part get their
+  own key stream - the first chunk with its opening tokens replaced by a digest of the range, the part and the whole
+  prefix - and no prompt can ever produce one.
+
+A window that fits one object keeps the plain form under its own token key, because that is what lets the store's own
+dedup share a chunk between two conversations with the same prefix. The head's envelope also carries the per-window
+layout (0 = a plain object, n = n parts), so a reader never has to probe: it reads the head, then exactly the objects the
+table names.
+
+`bytes_per_token` should be the model's real K/V size per token. Setting it too low still works - every record is simply
+cut into more objects - but each window then costs several round trips instead of one, so the tier prints the value it
+measured when that happens:
+
+```
+strata serve: shared cache: a 256-token window is 1573384 bytes, more than the 409600-byte object, so it is written in
+parts; STRATA_LMCACHE_BYTES_PER_TOKEN=1600, and 6147 would make it one object
+```
 
 Consequences worth knowing:
 

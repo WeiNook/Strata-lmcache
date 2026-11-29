@@ -91,13 +91,28 @@ std::string lmcache_info_line(const LmcacheSettings& s, const LmcacheStats& st) 
 // ---- the tier: one conversation <-> a chain of chunk objects ----------------------------------------------------
 namespace {
 
-// The head is its own object, and it must not share a key with any window: the store resolves a key's token range into
-// one object per chunk (a record can never span two) and keeps the first object it was given for a key, so two records
-// over one range are one record - the second is dropped and the first is what everybody reads.  Its range is therefore
-// [0, chunk) like the first window, and the two are told apart by the only thing this store certainly hashes: the
-// tokens.  The head's key stream is the conversation's first chunk with its opening tokens replaced by a digest of the
-// length and of the whole prefix; no prompt produces that stream, so the head can never be confused with a window or
-// with another turn's head.
+// A record is one session stream.  Two hard rules of the store meet here:
+//
+//   * a key's token range is resolved into one object per chunk and the commit must carry exactly that many tensors, so
+//     a record may never span two chunks - and two records may never share one range either (the store keeps the first
+//     object it was given for a key, and its lookup did not reliably separate two records over one range by
+//     cache_salt);
+//   * an object has a fixed size, `chunk * bytes_per_token`.
+//
+// So every object of a record covers [0, chunk) of a key stream of its own, and a record larger than one object is
+// written as several of them: an envelope (how long the stream is, how many objects it took, and the conversation's
+// per-window layout) followed by slices.  A long conversation's head is exactly that case - it carries the running state
+// of every checkpoint it holds, hundreds of MB on a large model - and so is a window when `bytes_per_token` is set below
+// the model's real K/V size.
+//
+// A window that fits one object keeps the plain form under its own token key, because that is what lets the store's own
+// dedup share a chunk between two conversations with the same prefix.  The head never does: its size is unbounded, so it
+// is always written with an envelope, which also carries the layout a reader needs to find the windows.
+constexpr uint32_t kRecordMagic = 0x31505253u;                       // "SRP1"
+constexpr size_t kEnvelopeHeader = 8 + 8 + 4 + 8 + 8 + 4;            // magic, stream, parts, start, end, layout
+
+// The head's own key stream: the conversation's first chunk with its opening tokens replaced by a digest of the length
+// and of the whole prefix.  No prompt produces it, so a head can never be confused with a window.
 std::vector<int32_t> head_key_tokens(const std::vector<int32_t>& tokens, int64_t end, int64_t chunk) {
     const size_t n = std::min<size_t>(size_t(std::max<int64_t>(end, 0)), tokens.size());
     std::vector<int32_t> key(size_t(std::max<int64_t>(chunk, 0)), 0);
@@ -109,25 +124,31 @@ std::vector<int32_t> head_key_tokens(const std::vector<int32_t>& tokens, int64_t
     if (key.size() > 0) key[0] = int32_t(uint32_t(d));
     if (key.size() > 1) key[1] = int32_t(uint32_t(d >> 32));
     if (key.size() > 2) key[2] = int32_t(uint32_t(d * 0x9e3779b1u));
-    if (key.size() > 3) key[3] = 0x48454144;   // "HEAD": a head's key, never a prompt's own stream
+    if (key.size() > 3) key[3] = 0x48454144;   // "HEAD"
     return key;
 }
 
-// One record = one image serialized in the session format.  A published conversation is a handful of them: a HEAD
-// record (its tokens, checkpoints and running state, together with the first window's K/V) and one record per further
-// 256-token window of K/V.
-//
-// The head rides in the first window's record because of a hard rule of the store: a key's token range is resolved
-// into one object per chunk and the commit must carry exactly that many tensors, so a record can never span more than
-// one chunk - and two records may never share one, either.  The store keeps the first object it was given for a key
-// and its lookup does not reliably separate two records over the same range by their cache_salt (two records over
-// [0, 256) came back as each other in testing).  Giving the head its own range is therefore impossible, and folding it
-// into the first window's record costs one object per turn: the head changes on every turn, so the first window is
-// written again while the others are not.
-//
-// Each record is the same format a session file has, so the hash, the identity and the limits all come for free; what
-// changes is the composition, and that is what makes a growing conversation cheap: its earlier windows stay in the
-// store.
+// The key stream of part `part` of a record.  `kind` is 0 for a K/V window and 1 for the head: both are told apart from
+// a real prompt's stream (the opening tokens become a digest) and from each other, and no prompt can produce either.
+std::vector<int32_t> part_key_tokens(const std::vector<int32_t>& tokens, int64_t start, int64_t end, int64_t chunk,
+                                     int kind, int64_t part) {
+    const size_t n = std::min<size_t>(size_t(std::max<int64_t>(end, 0)), tokens.size());
+    std::vector<int32_t> key(size_t(std::max<int64_t>(chunk, 0)), 0);
+    std::copy(tokens.begin(), tokens.begin() + (std::ptrdiff_t) std::min<size_t>(n, key.size()), key.begin());
+    SessionHasher h(0x706172746b6579ull);   // "partkey"
+    h.update(&start, sizeof start);
+    h.update(&end, sizeof end);
+    h.update(&part, sizeof part);
+    h.update(&kind, sizeof kind);
+    h.update(tokens.data(), n * sizeof(int32_t));
+    const uint64_t d = h.digest();
+    if (key.size() > 0) key[0] = int32_t(uint32_t(d));
+    if (key.size() > 1) key[1] = int32_t(uint32_t(d >> 32));
+    if (key.size() > 2) key[2] = int32_t(uint32_t(d * 0x9e3779b1u));
+    if (key.size() > 3) key[3] = kind ? 0x48454144 : 0x50415254;   // "HEAD" / "PART"
+    return key;
+}
+
 class RamSink : public SessionSink {
 public:
     bool ok() const override { return true; }
@@ -162,8 +183,8 @@ private:
 class RamSource : public SessionSource {
 public:
     explicit RamSource(std::string bytes) : bytes_(std::move(bytes)) {
-        // An object is padded to the shape the store was registered with, so the bytes are longer than the record.
-        // The record's own header says how long it is (the payload length sits at offset 32 of the header).
+        // The last object of a record is padded to the object's size, so the bytes can be longer than the record.  The
+        // record's own header says how long it is (the payload length sits at offset 32 of the header).
         if (bytes_.size() >= kSessionHeaderBytes) {
             uint64_t payload = 0;
             for (int i = 7; i >= 0; --i) payload = (payload << 8) | uint8_t(bytes_[32 + i]);
@@ -190,26 +211,189 @@ private:
     size_t at_ = 0;
 };
 
-// Serializes one record and hands it to the store; `salt` says which kind it is ("" = a K/V window).
+struct Envelope {
+    uint64_t stream = 0;            // the record's own bytes, before padding
+    uint32_t parts = 1;             // how many objects it took
+    int64_t start = 0, end = 0;     // the range this record covers
+    std::vector<uint8_t> layout;    // per window: 0 = a plain object of its own, n = n parts (the head's own field)
+};
+
+std::string encode_envelope(const Envelope& e) {
+    std::string out(kEnvelopeHeader, '\0');
+    const uint32_t n = uint32_t(e.layout.size());
+    std::memcpy(&out[0], &kRecordMagic, 4);
+    std::memcpy(&out[4], &e.parts, 4);
+    std::memcpy(&out[8], &e.stream, 8);
+    std::memcpy(&out[16], &e.start, 8);
+    std::memcpy(&out[24], &e.end, 8);
+    std::memcpy(&out[32], &n, 4);
+    out.append(reinterpret_cast<const char*>(e.layout.data()), e.layout.size());
+    return out;
+}
+
+bool decode_envelope(const std::string& in, Envelope& e) {
+    if (in.size() < kEnvelopeHeader) return false;
+    uint32_t magic = 0, parts = 0, n = 0;
+    std::memcpy(&magic, in.data(), 4);
+    if (magic != kRecordMagic) return false;
+    std::memcpy(&parts, in.data() + 4, 4);
+    std::memcpy(&e.stream, in.data() + 8, 8);
+    std::memcpy(&e.start, in.data() + 16, 8);
+    std::memcpy(&e.end, in.data() + 24, 8);
+    std::memcpy(&n, in.data() + 32, 4);
+    if (parts == 0 || in.size() < kEnvelopeHeader + n) return false;
+    e.parts = parts;
+    e.layout.assign(in.begin() + (std::ptrdiff_t) kEnvelopeHeader, in.begin() + (std::ptrdiff_t) (kEnvelopeHeader + n));
+    return true;
+}
+
+// How many objects a record of `bytes` takes, its envelope (`envelope` bytes, which includes the head's layout table)
+// included; -1 when the envelope alone does not fit an object.
+int64_t parts_needed(size_t bytes, size_t object, size_t envelope) {
+    if (object <= envelope) return -1;
+    const size_t first = object - envelope;
+    if (bytes <= first) return 1;
+    return 1 + int64_t((bytes - first + object - 1) / object);
+}
+
+// What a reader has to know about this record: 0 = one plain object under its own key.
+int layout_of(size_t bytes, size_t object) {
+    if (bytes <= object) return 0;
+    const int64_t n = parts_needed(bytes, object, kEnvelopeHeader);
+    return n < 0 ? 0 : int(n > 255 ? 255 : n);
+}
+
+// Writes one record.  `kind` 0 = a K/V window (plain when it fits), 1 = the head (always enveloped); `parts` reports
+// which form was used: 0 = the plain one, n = n objects.
+bool put_body(LmcacheStore& store, const std::string& body, const std::vector<int32_t>& tokens, int64_t start,
+              int64_t end, int64_t chunk, int kind, const std::vector<uint8_t>& layout, const char* salt,
+              std::string& why, int64_t& parts) {
+    const size_t object = store.object_bytes();
+    if (kind == 0 && body.size() <= object) {
+        parts = 0;
+        return store.put_object(tokens, start, end, body.data(), body.size(), why, salt);
+    }
+    Envelope env;
+    env.stream = body.size();
+    env.start = start;
+    env.end = end;
+    env.layout = layout;
+    const int64_t count = parts_needed(body.size(), object, kEnvelopeHeader + layout.size());
+    if (count < 0) {
+        why = "the store's object (" + std::to_string(object) + " bytes) cannot hold a record's header";
+        return false;
+    }
+    if (count > 255) {
+        why = "a record needs " + std::to_string(count) + " objects, more than this code writes";
+        return false;
+    }
+    env.parts = uint32_t(count);
+    const std::string head = encode_envelope(env);
+    const size_t first = object - head.size();
+    size_t at = 0;
+    for (int64_t p = 0; p < count; ++p) {
+        const size_t room = p == 0 ? first : object;
+        const size_t take = std::min(room, body.size() - at);
+        std::string piece;
+        if (p == 0) piece = head;
+        piece.append(body, at, take);
+        const std::vector<int32_t> key = part_key_tokens(tokens, start, end, chunk, kind, p);
+        if (!store.put_object(key, 0, chunk, piece.data(), piece.size(), why, nullptr)) return false;
+        at += take;
+    }
+    parts = count;
+    return true;
+}
+
+// Reads one record back.  `parts` as it was written (0 = the plain form); -1 asks the enveloped form without knowing how
+// many objects it took.  `env` comes back filled for the enveloped form (its layout is the head's).
+bool get_body(LmcacheStore& store, const std::vector<int32_t>& tokens, int64_t start, int64_t end, int64_t chunk,
+              int kind, const char* salt, int64_t parts, bool& present, std::string& out, Envelope& env,
+              std::string& why) {
+    present = false;
+    out.clear();
+    if (parts == 0) {
+        if (!store.get_object(tokens, start, end, out, present, why, salt)) return false;
+        return true;
+    }
+    const size_t object = store.object_bytes();
+    std::string first;
+    const std::vector<int32_t> key0 = part_key_tokens(tokens, start, end, chunk, kind, 0);
+    if (!store.get_object(key0, 0, chunk, first, present, why, nullptr)) return false;
+    if (!present) return true;
+    if (!decode_envelope(first, env)) {
+        why = "the record found there is not in the form this code writes";
+        return false;
+    }
+    const size_t head = kEnvelopeHeader + env.layout.size();
+    if (head > first.size()) {
+        why = "the record's own header is longer than the object that holds it";
+        return false;
+    }
+    const size_t first_room = object > head ? object - head : 0;
+    out.assign(first, head, std::min(first_room, size_t(env.stream)));
+    for (uint32_t p = 1; p < env.parts && out.size() < env.stream; ++p) {
+        std::string piece;
+        bool has = false;
+        const std::vector<int32_t> key = part_key_tokens(tokens, start, end, chunk, kind, p);
+        if (!store.get_object(key, 0, chunk, piece, has, why, nullptr)) return false;
+        if (!has) {
+            why = "the record is missing part " + std::to_string(p) + " of " + std::to_string(env.parts);
+            return false;
+        }
+        const size_t take = std::min(object, size_t(env.stream) - out.size());
+        if (piece.size() < take) {
+            why = "the record's part " + std::to_string(p) + " is shorter than the object it was written to";
+            return false;
+        }
+        out.append(piece, 0, take);
+    }
+    if (out.size() != env.stream) {
+        why = "the record came back with " + std::to_string(out.size()) + " of " + std::to_string(env.stream) + " bytes";
+        return false;
+    }
+    return true;
+}
+
+// Serializes one record and hands it to the store; `parts` as put_body reports it.
 bool put_record(LmcacheStore& store, const SavedConversation& image, const std::vector<SessionKvSource>* kv,
-                const std::vector<int32_t>& tokens, int64_t start, int64_t end, const char* salt,
-                const SessionFileIdentity& id, std::string& why) {
+                const std::vector<int32_t>& tokens, int64_t start, int64_t end, int64_t chunk, int kind,
+                const std::vector<uint8_t>& layout, const char* salt, const SessionFileIdentity& id, std::string& why,
+                int64_t& parts) {
     RamSink sink;
     SessionStatus st;
     size_t bytes = 0;
     const bool wrote = kv ? session_stream_write(sink, image, *kv, id, bytes, why, &st)
                           : session_stream_write(sink, image, id, bytes, why, &st);
     if (!wrote) return false;
-    return store.put_object(tokens, start, end, sink.bytes().data(), sink.bytes().size(), why, salt);
+    return put_body(store, sink.bytes(), tokens, start, end, chunk, kind, layout, salt, why, parts);
 }
 
-// Reads one record back, or reports a miss.
-bool get_record(LmcacheStore& store, const std::vector<int32_t>& tokens, int64_t start, int64_t end, const char* salt,
-                const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, bool& present,
-                std::string& why) {
+// How many bytes this record would take, without keeping it: the head carries the window layout, so the sizes are needed
+// before anything is written.
+bool record_bytes(const SavedConversation& image, const std::vector<SessionKvSource>* kv,
+                  const std::vector<int32_t>& tokens, const SessionFileIdentity& id, size_t& bytes, std::string& why) {
+    RamSink sink;
+    SessionStatus st;
+    size_t payload = 0;
+    const bool wrote = kv ? session_stream_write(sink, image, *kv, id, payload, why, &st)
+                          : session_stream_write(sink, image, id, payload, why, &st);
+    if (!wrote) return false;
+    bytes = sink.bytes().size();
+    (void) tokens;
+    return true;
+}
+
+// Reads one record back and parses it, or reports a miss.
+bool get_record(LmcacheStore& store, const std::vector<int32_t>& tokens, int64_t start, int64_t end, int64_t chunk,
+                int kind, const char* salt, int64_t parts, const SessionFileIdentity& id,
+                const SessionReadLimits& limits, SavedConversation& out, bool& present, std::string& why,
+                std::vector<uint8_t>* layout_out = nullptr) {
     std::string bytes;
-    if (!store.get_object(tokens, start, end, bytes, present, why, salt)) return false;
+    Envelope env;
+    if (!get_body(store, tokens, start, end, chunk, kind, salt, parts, present, bytes, env, why)) return false;
     if (!present) return true;
+    if (layout_out) *layout_out = env.layout;
     RamSource source(std::move(bytes));
     size_t read = 0;
     SessionStatus st;
@@ -264,9 +448,49 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
         return false;
     }
     const int64_t total = chunk_windows(tokens, chunk);
+    const size_t object = store_->object_bytes();
+    const int64_t already = published_windows(tokens, chunk);
     const auto t0 = std::chrono::steady_clock::now();
-    // 1. the head: the conversation's tokens, checkpoints and running state, in one small object of its own (see
-    //    head_key_tokens).  It is rewritten on every publish, because it grows with the conversation.
+    // 1. what each window looks like: 0 = one plain object under its own key (the store's dedup then shares it with any
+    //    other conversation holding the same prefix), n = n objects.  A window only needs parts when
+    //    STRATA_LMCACHE_BYTES_PER_TOKEN is set below the model's real K/V size, but the head always does (it carries
+    //    every checkpoint's running state), so the table goes in the head and a reader never has to probe.
+    std::vector<uint8_t> layout(size_t(total), 0);
+    {
+        const std::vector<uint8_t> known = published_layout(tokens, chunk);
+        for (size_t i = 0; i < known.size() && i < layout.size(); ++i) layout[i] = known[i];
+    }
+    size_t widest = 0;   // the largest window this publish adds, for the one hint below
+    for (int64_t i = already; i < total; ++i) {
+        ChunkWindow window{i * chunk, chunk};
+        SavedConversation piece;
+        const bool cut = kv ? chunk_extract_from(image, *kv, window, piece, why)
+                            : chunk_extract(image, window, piece, why);
+        if (!cut) {
+            ++stats_.failed;
+            stats_.connected = false;
+            return false;
+        }
+        size_t bytes = 0;
+        if (!record_bytes(piece, nullptr, tokens, id, bytes, why)) {
+            ++stats_.failed;
+            stats_.connected = false;
+            return false;
+        }
+        layout[size_t(i)] = uint8_t(layout_of(bytes, object));
+        widest = std::max(widest, bytes);
+    }
+    // A window that had to be cut means the object is smaller than the model's K/V: it works (the parts are put back
+    // together on read) but every window costs several round trips instead of one.  Say what the knob should be, once
+    // per publish, so an operator can fix it with a restart instead of guessing.
+    if (widest > object) {
+        const int64_t need = (int64_t(widest) + chunk - 1) / chunk;
+        std::fprintf(stderr,
+                     "strata serve: shared cache: a %lld-token window is %zu bytes, more than the %zu-byte object, so it "
+                     "is written in parts; STRATA_LMCACHE_BYTES_PER_TOKEN=%lld, and %lld would make it one object\n",
+                     (long long) chunk, widest, object, (long long) settings_.bytes_per_token, (long long) need);
+    }
+    // 2. the head: the conversation's tokens, checkpoints and running state, always enveloped (see put_body).
     {
         SavedConversation head = image;
         for (ConversationKv& k : head.kv) {
@@ -283,15 +507,15 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
         for (auto it = head.live.imgs.begin(); it != head.live.imgs.end();)
             it = it->start >= total * chunk ? head.live.imgs.erase(it) : it + 1;
         const std::vector<int32_t> hkey = head_key_tokens(tokens, total * chunk, chunk);
-        if (!put_record(*store_, head, nullptr, hkey, 0, chunk, nullptr, id, why)) {
+        int64_t parts = 0;
+        if (!put_record(*store_, head, nullptr, hkey, 0, chunk, chunk, 1, layout, nullptr, id, why, parts)) {
             ++stats_.failed;
             stats_.connected = false;
             return false;
         }
     }
-    // 2. the windows the store does not hold yet.  Since a conversation only grows, the ones written by an earlier
+    // 3. the windows the store does not hold yet.  Since a conversation only grows, the ones written by an earlier
     //    publish are still there: writing them again would send the whole state on every turn.
-    const int64_t already = published_windows(tokens, chunk);
     int64_t written = 0;
     for (int64_t i = already; i < total; ++i) {
         ChunkWindow window{i * chunk, chunk};
@@ -303,14 +527,16 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
             stats_.connected = false;
             return false;
         }
-        if (!put_record(*store_, piece, nullptr, tokens, window.first, window.first + chunk, nullptr, id, why)) {
+        int64_t parts = 0;
+        if (!put_record(*store_, piece, nullptr, tokens, window.first, window.first + chunk, chunk, 0, {}, nullptr, id,
+                        why, parts)) {
             ++stats_.failed;
             stats_.connected = false;
             return false;
         }
         ++written;
     }
-    remember_published(tokens, total, chunk);
+    remember_published(tokens, total, chunk, layout);
     if (written > 0) {
         ++stats_.published;
         stats_.published_bytes += int64_t(written) * int64_t(store_->object_bytes());
@@ -328,7 +554,17 @@ int64_t LmcacheTier::published_windows(const std::vector<int32_t>& tokens, int64
     return 0;
 }
 
-void LmcacheTier::remember_published(const std::vector<int32_t>& tokens, int64_t windows, int64_t chunk) {
+std::vector<uint8_t> LmcacheTier::published_layout(const std::vector<int32_t>& tokens, int64_t chunk) const {
+    (void) chunk;
+    for (auto it = published_.rbegin(); it != published_.rend(); ++it) {
+        if (it->ids.size() > tokens.size() || !std::equal(it->ids.begin(), it->ids.end(), tokens.begin())) continue;
+        return it->layout;
+    }
+    return {};
+}
+
+void LmcacheTier::remember_published(const std::vector<int32_t>& tokens, int64_t windows, int64_t chunk,
+                                     const std::vector<uint8_t>& layout) {
     const size_t held = std::min(tokens.size(), size_t(std::max<int64_t>(windows, 0) * chunk));
     for (auto it = published_.begin(); it != published_.end(); ++it) {
         // The same conversation, now as long or longer: the entry follows it rather than piling a second one up, so
@@ -336,10 +572,15 @@ void LmcacheTier::remember_published(const std::vector<int32_t>& tokens, int64_t
         if (it->ids.size() <= held && std::equal(it->ids.begin(), it->ids.end(), tokens.begin())) {
             if (held > it->ids.size()) it->ids.assign(tokens.begin(), tokens.begin() + (std::ptrdiff_t) held);
             it->windows = std::max(it->windows, windows);
+            if (layout.size() >= size_t(it->windows)) it->layout = layout;
             return;
         }
     }
-    published_.push_back(Published{std::vector<int32_t>(tokens.begin(), tokens.begin() + (std::ptrdiff_t) held), windows});
+    Published entry;
+    entry.ids.assign(tokens.begin(), tokens.begin() + (std::ptrdiff_t) held);
+    entry.windows = windows;
+    entry.layout = layout;
+    published_.push_back(std::move(entry));
     // One instance serves several conversations at once (an agent's main thread, its subagents, another person's chat),
     // and a conversation only grows: forgetting one after two others means its next turn re-sends every window it
     // already has - the whole state, on every turn, which is what the cutting up exists to avoid.  Eight is more than
@@ -388,22 +629,30 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
     SavedConversation head;
     bool present = false;
     int64_t total = 0;
+    std::vector<uint8_t> head_layout;   // per window: 0 = a plain object, n = n parts
     const int64_t want = (int64_t(tokens.size()) / chunk) * chunk;
     for (int64_t end = want, tries = 0; end >= chunk && tries < 8; end -= chunk, ++tries) {
         const std::vector<int32_t> hkey = head_key_tokens(tokens, end, chunk);
-        if (!get_record(*store_, hkey, 0, chunk, nullptr, id, limits, head, present, why)) {
+        std::vector<uint8_t> layout;
+        if (!get_record(*store_, hkey, 0, chunk, chunk, 1, nullptr, -1, id, limits, head, present, why, &layout)) {
             ++stats_.failed;
             stats_.connected = false;
             return false;
         }
         if (present) {
             total = end / chunk;
+            head_layout = std::move(layout);
             break;
         }
     }
     if (!present || total <= 0) {
         stats_.connected = true;   // the store answered: it simply does not have this prefix
         why = "no session for this prefix";
+        return false;
+    }
+    if (int64_t(head_layout.size()) != total) {
+        stats_.connected = true;
+        why = "the head does not describe the windows it covers";
         return false;
     }
     if (int64_t(head.live.ids.size()) != total * chunk) {
@@ -430,7 +679,7 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
     }
     // 2. the first window: it gives the image its shape, and loses the head's running state onto it.
     SavedConversation first;
-    if (!get_record(*store_, tokens, 0, chunk, nullptr, id, limits, first, present, why)) {
+    if (!get_record(*store_, tokens, 0, chunk, chunk, 0, nullptr, head_layout[0], id, limits, first, present, why)) {
         ++stats_.failed;
         stats_.connected = false;
         return false;
@@ -457,7 +706,8 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
     //    head's running arrays belong to the whole conversation.
     for (int64_t i = 1; i < total; ++i) {
         SavedConversation piece;
-        if (!get_record(*store_, tokens, i * chunk, (i + 1) * chunk, nullptr, id, limits, piece, present, why)) {
+        if (!get_record(*store_, tokens, i * chunk, (i + 1) * chunk, chunk, 0, nullptr, head_layout[size_t(i)], id,
+                        limits, piece, present, why)) {
             ++stats_.failed;
             stats_.connected = false;
             return false;
@@ -474,7 +724,7 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
         }
     }
     out = std::move(image);
-    remember_published(tokens, total, chunk);   // what is in the store is now known to be there
+    remember_published(tokens, total, chunk, head_layout);   // what is in the store is now known to be there
     ++stats_.hits;
     stats_.restored += 1;
     stats_.restored_bytes += int64_t(out.bytes());

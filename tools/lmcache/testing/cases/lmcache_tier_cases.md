@@ -9,7 +9,7 @@ build/cpu-check/lmcache_tier_test                          # offline: the in-mem
 build/cpu-check/lmcache_tier_test tcp://127.0.0.1:5555      # and the whole thing again, against a real store
 ```
 
-26 cases, 198 assertion sites (15 of them in the `live` section below).  The binary
+28 cases, 218 assertion sites (18 of them in the `live` section below).  The binary
 reports the assertions it executed per run; the count here is the call sites in the source (a loop runs its
 site once per iteration).
 
@@ -32,6 +32,8 @@ site once per iteration).
 | `a_picture_is_never_served_for_another_picture` | A picture is a run of placeholder tokens: two users who send the same words with different screenshots produce the SAME token ids and DIFFERENT K/V.  One key cannot hold both (the store keeps the first object it was given), so the second conversation's state is simply not stored - and every reader must then refuse it.  That refusal is the caller's check (conversation_prefix: same pictures, same steering), which this exercises end to end. | 9 |
 | `a_picture_inside_the_prefix_gates_the_match` | The stored prefix cuts at a whole chunk, so a picture before that cut is part of the state and one after it is not: the caller's own check (conversation_prefix, which this exercises) must follow the same line. | 7 |
 | `a_long_file_prefix_is_shared_by_two_questions` | An agent pastes the same long file twice with two different questions.  The file's windows are the same objects, so the second question must restore them instead of reading the file again - and never send them a second time. | 8 |
+| `a_head_larger_than_one_object_is_split` | - | 8 |
+| `a_window_larger_than_one_object_is_split` | The same for a window: `bytes_per_token` set below the model's real K/V size makes a 256-token record larger than one object, and that must work (more round trips) rather than fail the publish. | 9 |
 | `the_image_form_the_engine_publishes` | The form the writer really publishes: the K/V already inside the image, cut by chunk_extract. | 8 |
 | `a_missing_window_refuses_the_whole_chain` | One window lost (the store evicted it, or the publish was cut short) makes the chain unusable: the state's running arrays belong to the whole conversation, so a shorter prefix assembled from the rest would be wrong. | 5 |
 | `a_corrupt_object_in_the_store_is_refused` | What the store hands back is never trusted: every record carries its own hash and the session format's checks.  A torn write, a reused key from another tool, a truncated object - all of them end as "not restored", never as a state the engine would continue from. | 7 |
@@ -44,7 +46,7 @@ site once per iteration).
 
 ## `live(endpoint)` - the same shapes against a real LMCache store
 
-Only run when an endpoint is given (15 assertions).  It publishes and reads back:
+Only run when an endpoint is given (18 assertions).  It publishes and reads back:
 
 1. a 1024-token session, and the same state from a second engine on the same store;
 2. 16 concurrent reads from two engines (the store's per-session prefetch state, the shared `request_id` bug);

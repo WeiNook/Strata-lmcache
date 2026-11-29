@@ -823,6 +823,81 @@ void a_long_file_prefix_is_shared_by_two_questions() {
 
 
 
+// A conversation's head carries the running state of every checkpoint it holds, so it grows with the conversation - a
+// deployment saw 563 MB.  The store's object is `chunk * bytes_per_token` (1.5 MB there), so the head has to be split:
+// envelope plus slices, each object of its own, under part keys.
+void make_heavy(Session& s, size_t state_bytes, size_t checkpoints) {
+    s.image.live.gdn.assign(state_bytes / 3, 0x11);
+    s.image.live.ple.assign(state_bytes / 3, 0x22);
+    s.image.live.tails.assign(state_bytes / 3, 0x33);
+    for (size_t i = 0; i < checkpoints; ++i) {
+        ConversationCheckpoint c = checkpoint(8, uint8_t(0x40 + i));
+        c.gdn.assign(state_bytes / 3, uint8_t(0x51 + i));
+        c.ple.assign(state_bytes / 3, uint8_t(0x61 + i));
+        c.tails.assign(state_bytes / 3, uint8_t(0x71 + i));
+        s.image.checkpoints.push_back(std::move(c));
+    }
+}
+
+void a_head_larger_than_one_object_is_split() {
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
+    FakeStore* raw = store.get();
+    const size_t object = raw->object_bytes();
+    LmcacheTier tier(test_settings(), std::move(store));
+    const SessionFileIdentity id{0xa1a1a1a1b2b2b2b2ull, 0xc3c3c3c3d4d4d4d4ull};
+    std::string why;
+
+    Session s = make_session(1024);
+    make_heavy(s, object * 9, 3);   // ~9 objects of running state plus the windows
+    check(publish_ok(tier, s, id, "a heavy head", why), "a head larger than one object publishes");
+    check(raw->objects.size() > size_t(1 + 4), "the head took more than one object");
+    check(raw->objects.size() < size_t(1 + 4 + 40), "but not one object per byte either");
+
+    SavedConversation back;
+    const bool heavy_ok = tier.restore(s.tokens, id, back, {}, why);
+    if (!heavy_ok) std::fprintf(stderr, "  heavy restore: %s\n", why.c_str());
+    check(heavy_ok, "and comes back");
+    check(same_state(s.image, back), "with every checkpoint's state intact");
+    check(back.live.gdn == s.image.live.gdn && back.live.ple == s.image.live.ple &&
+              back.live.tails == s.image.live.tails,
+          "the head's own running state came back byte for byte");
+    check(back.checkpoints.size() == s.image.checkpoints.size() &&
+              back.checkpoints.back().gdn == s.image.checkpoints.back().gdn,
+          "and so did the last checkpoint's");
+    check(buffer_equals(back.kv[0].k, s.parts[0][0]), "the K/V is not disturbed by the parts");
+}
+
+// The same for a window: `bytes_per_token` set below the model's real K/V size makes a 256-token record larger than one
+// object, and that must work (more round trips) rather than fail the publish.
+void a_window_larger_than_one_object_is_split() {
+    const int64_t small = per_token() / 4;   // an object a quarter of what a window needs
+    auto store = std::make_unique<FakeStore>(small + 64);
+    FakeStore* raw = store.get();
+    LmcacheTier tier(test_settings(), std::move(store));
+    const SessionFileIdentity id{0xe1e1e1e1f2f2f2f2ull, 0x0303030304040404ull};
+    std::string why;
+
+    Session s = make_session(1024);
+    const int at_first = raw->puts;
+    check(publish_ok(tier, s, id, "windows of several parts", why), "windows larger than one object publish");
+    const int window_parts = (raw->puts - at_first - 1) / 4;   // one head, four windows
+    check(window_parts >= 2, "each window took several objects");
+    check(raw->objects.size() >= size_t(1 + 4 * size_t(window_parts)), "and the store holds all of them");
+
+    SavedConversation back;
+    check(tier.restore(s.tokens, id, back, {}, why), "and the chain comes back");
+    check(buffer_equals(back.kv[0].k, s.parts[0][0]) && buffer_equals(back.kv[1].pooled, s.parts[1][4]),
+          "byte for byte, both layers");
+
+    // The head tells the reader the form, so a later turn only adds what is new - parts and all.
+    Session grown = make_session(1280);   // the same conversation, one window further
+    const int before = raw->puts;
+    check(publish_ok(tier, grown, id, "grown", why), "the grown conversation publishes over the parts");
+    check(raw->puts - before == 1 + window_parts, "one head and one new window, not the four already there");
+    check(tier.restore(grown.tokens, id, back, {}, why), "and restores at the longer length");
+    check(buffer_equals(back.kv[0].k, grown.parts[0][0]), "with the earlier windows intact");
+}
+
 // The engine's writer publishes an image that ALREADY carries its K/V, so the tier cuts it with chunk_extract (a copy
 // out of the image's buffers).  Every other test here publishes the source form, which the engine only uses when the
 // K/V is pulled from its layers as it goes - two different cuts, and the one the deployment takes was untested.
@@ -1074,13 +1149,17 @@ void a_state_the_caller_already_beats_is_not_transferred() {
 
 // ---- against a real store, when an endpoint is given ------------------------------------------------------------
 
+// One instance id per (size, slot): the store keeps the shape a context was registered with, so two runs that register
+// the same id with different object sizes would make every later commit fail inside the store.
+int64_t instance_id(int slot) { return 900000 + (per_token() % 1000) * 100 + slot; }
+
 int live(const std::string& endpoint) {
     LmcacheSettings s = test_settings();
     s.rpc = endpoint;
     s.model = "strata/tier-selftest";
     s.bytes_per_token = per_token();   // the fixture's shape, so one window is one object
     s.min_tokens = 256;
-    LmcacheTier tier(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, 9911));
+    LmcacheTier tier(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, instance_id(1)));
 
     Session session = make_session(1024);
     const SessionFileIdentity id{0xabcdef0123456789ull, 0x0fedcba987654321ull};
@@ -1122,10 +1201,33 @@ int live(const std::string& endpoint) {
               "live: with both layers byte for byte");
     }
 
+    // A head larger than the store's object: this is what a deployment hit (563 MB of running state against a 1.5 MB
+    // object), and it is the case the whole envelope exists for.
+    {
+        Session heavy = make_session(1280, 51);
+        make_heavy(heavy, size_t(9) << 20, 2);   // ~27 MB with its checkpoints: many objects at 1.5 MB
+        const SessionFileIdentity hid{0x9999888877776666ull, 0x5555444433332222ull};
+        if (!tier.publish(heavy.image, heavy.kv, heavy.tokens, hid, why)) {
+            std::fprintf(stderr, "live heavy publish: %s\n", why.c_str());
+            return 2;
+        }
+        SavedConversation got;
+        if (!tier.restore(heavy.tokens, hid, got, {}, why)) {
+            std::fprintf(stderr, "live heavy restore: %s\n", why.c_str());
+            return 2;
+        }
+        check(same_state(heavy.image, got), "live: a head larger than one object round-trips");
+        check(got.live.gdn == heavy.image.live.gdn && got.live.tails == heavy.image.live.tails,
+              "live: its running state came back whole across the parts");
+        check(got.checkpoints.size() == heavy.image.checkpoints.size() &&
+                  got.checkpoints[1].ple == heavy.image.checkpoints[1].ple,
+              "live: and so did a checkpoint's");
+    }
+
     // The deployment this was written for runs four engines against one store: what one publishes, another reads.
     // A second instance (another instance_id, same model and geometry) must find the first one's session.
     {
-        LmcacheTier second(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, 9912));
+        LmcacheTier second(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, instance_id(2)));
         SavedConversation other;
         if (!second.restore(session.tokens, id, other, {}, why)) {
             std::fprintf(stderr, "live second engine restore: %s\n", why.c_str());
@@ -1138,8 +1240,8 @@ int live(const std::string& endpoint) {
     // so this is the case where a store that keys its prefetch state by it would make the two collide: every read
     // must still hit.
     {
-        LmcacheTier a(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, 9913));
-        LmcacheTier b(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, 9914));
+        LmcacheTier a(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, instance_id(3)));
+        LmcacheTier b(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, instance_id(4)));
         std::atomic<int> hits{0};
         auto hammer = [&](LmcacheTier& t, int rounds) {
             for (int i = 0; i < rounds; ++i) {
@@ -1159,7 +1261,7 @@ int live(const std::string& endpoint) {
     {
         LmcacheSettings g = s;
         g.min_tokens = 8192;
-        LmcacheTier gated(g, lmcache_zmq_store(g.rpc, g.model, g.bytes_per_token, 9920));
+        LmcacheTier gated(g, lmcache_zmq_store(g.rpc, g.model, g.bytes_per_token, instance_id(5)));
         const SessionFileIdentity bid{0xaaaabbbbccccddddull, 0x1111222233334444ull};
         Session big = make_session(9216, 7);   // 36 whole chunks (its own opening, so no other fixture shadows it)
         if (!gated.publish(big.image, big.kv, big.tokens, bid, why)) {
@@ -1182,9 +1284,9 @@ int live(const std::string& endpoint) {
     {
         LmcacheSettings ls = s;
         ls.min_tokens = 512;
-        LmcacheTier apt(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, 9940));
-        LmcacheTier bpt(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, 9941));
-        LmcacheTier cpt(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, 9942));
+        LmcacheTier apt(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(6)));
+        LmcacheTier bpt(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(7)));
+        LmcacheTier cpt(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(8)));
         const SessionFileIdentity pid{0x1111222233334444ull, 0x5555666677778888ull};
         Session first = make_session(1024, 31);
         Session second = make_session(1024, 31);
@@ -1225,8 +1327,8 @@ int live(const std::string& endpoint) {
     {
         LmcacheSettings ls = s;
         ls.min_tokens = 512;
-        LmcacheTier e0(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, 9930));
-        LmcacheTier e1(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, 9931));
+        LmcacheTier e0(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(9)));
+        LmcacheTier e1(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(10)));
         const SessionFileIdentity uid{0x0102030405060708ull, 0x090a0b0c0d0e0f10ull};
         std::vector<Session> users;
         users.reserve(3);
@@ -1294,6 +1396,8 @@ int main(int argc, char** argv) {
     a_picture_inside_the_prefix_gates_the_match();
     a_long_file_prefix_is_shared_by_two_questions();
     a_state_the_caller_already_beats_is_not_transferred();
+    a_head_larger_than_one_object_is_split();
+    a_window_larger_than_one_object_is_split();
     the_image_form_the_engine_publishes();
     a_missing_window_refuses_the_whole_chain();
     a_corrupt_object_in_the_store_is_refused();

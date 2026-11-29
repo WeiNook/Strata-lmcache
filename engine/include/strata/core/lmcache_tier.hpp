@@ -117,9 +117,12 @@ private:
     struct Published {
         std::vector<int32_t> ids;   // the tokens the windows cover (the conversation's prefix at the last publish)
         int64_t windows = 0;
+        std::vector<uint8_t> layout;   // per window: 0 = one plain object, n = n parts (what the head was told)
     };
     int64_t published_windows(const std::vector<int32_t>& tokens, int64_t chunk) const;
-    void remember_published(const std::vector<int32_t>& tokens, int64_t windows, int64_t chunk);
+    std::vector<uint8_t> published_layout(const std::vector<int32_t>& tokens, int64_t chunk) const;
+    void remember_published(const std::vector<int32_t>& tokens, int64_t windows, int64_t chunk,
+                            const std::vector<uint8_t>& layout);
     std::vector<Published> published_;   // the conversations in flight, least recently published first
 
     LmcacheSettings settings_;

@@ -97,8 +97,12 @@ public:
                 return false;
             }
         }
+        // A fresh instance id per registration: the store keeps the shape a context was registered with and does not
+        // replace it ("already registered; refreshing liveness"), so re-registering a id whose shape has changed leaves
+        // every later commit failing on the server side, where the caller can only see a timeout.  The id is not part of
+        // an object's key (that is the chunk hash, the model and the salt), so a new one loses nothing.
         ContextSpec spec;
-        spec.instance_id = instance_;
+        spec.instance_id = instance_ + epoch_++;
         spec.model_name = model_;
         spec.block_size = kChunkTokens;
         spec.num_layers = 1;
@@ -295,6 +299,7 @@ private:
     std::string endpoint_, model_;
     int64_t per_token_;
     int64_t instance_;
+    mutable int64_t epoch_ = 0;   // bumped per registration (see open)
     mutable uint64_t next_request_ = 1;   // make_key's transfer id: one per put/get, never reused
     std::chrono::steady_clock::time_point next_try_{};   // after a failure: when the store is worth another try
     Dealer dealer_;
