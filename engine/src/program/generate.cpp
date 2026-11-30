@@ -13632,8 +13632,11 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(lmcache_pub_mu);
                 const auto t0 = Clock::now();
                 if (lmcache_pub->publish(img, *spill_id, ids, e)) {
-                    std::fprintf(stderr, "strata serve: shared cache: published %zu tokens (%s) in %.1f ms; %s", ids.size(),
-                                 why, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                    // The identity the record is bound to travels with the line: a reader on another instance that
+                    // reports "another engine configuration" can then be compared field for field with the writer.
+                    std::fprintf(stderr, "strata serve: shared cache: published %zu tokens (%s) id=%016llx/%016llx in %.1f ms; %s",
+                                 ids.size(), why, (unsigned long long) spill_id->model, (unsigned long long) spill_id->config,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                                  strata::core::lmcache_info_line(lmcache_pub->settings(), lmcache_pub->stats()).c_str());
                 } else {
                     std::fprintf(stderr, "strata serve: shared cache: not published (%s): %s\n", why, e.c_str());
@@ -18897,8 +18900,9 @@ int main(int argc, char** argv) {
                         // request, with the tier's own reason: below the cost gate, no session for this prefix (the
                         // prompt tokens differ), another engine configuration (the fingerprint differs), the store not
                         // answering, or a state no longer than what this request already holds.
-                        std::fprintf(stderr, "strata serve: shared cache: no hit for %zu tokens (%s)\n",
-                                     ids.size(), why.empty() ? "nothing for this prefix" : why.c_str());
+                        std::fprintf(stderr, "strata serve: shared cache: no hit for %zu tokens id=%016llx/%016llx (%s)\n",
+                                     ids.size(), (unsigned long long) lc_id.model, (unsigned long long) lc_id.config,
+                                     why.empty() ? "nothing for this prefix" : why.c_str());
                     }
                 }
             }
