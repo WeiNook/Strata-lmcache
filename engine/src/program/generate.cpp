@@ -18891,6 +18891,14 @@ int main(int argc, char** argv) {
                                                  "in favour of the RAM tier's %lld\n", (long long) matched.first,
                                          (long long) floor_tokens);
                         }
+                    } else {
+                        // A miss looks exactly like the feature being off (the request just prefills), so "why did the
+                        // other instance not reuse this?" cannot be answered from the log.  One line per candidate
+                        // request, with the tier's own reason: below the cost gate, no session for this prefix (the
+                        // prompt tokens differ), another engine configuration (the fingerprint differs), the store not
+                        // answering, or a state no longer than what this request already holds.
+                        std::fprintf(stderr, "strata serve: shared cache: no hit for %zu tokens (%s)\n",
+                                     ids.size(), why.empty() ? "nothing for this prefix" : why.c_str());
                     }
                 }
             }

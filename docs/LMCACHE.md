@@ -390,6 +390,15 @@ bytes of every RPC payload, so both can be re-verified against a new LMCache ver
   allocated eagerly at startup, so a 48 GB pool on a 16 GB machine dies with
   `can't allocate memory: you tried to allocate 51539611648 bytes` (`Error code 12`). Size it to what the host can
   hold, or move the store to a bigger machine.
+* **Another instance does not reuse what this one published.** The monitor's "Shared cache" numbers are the store's
+  whole view (its HTTP `/status`), not this engine's: they say nothing about whether this engine's ZMQ side reached
+  the store. Look in the engine's own log for `strata serve: shared cache:`. `published N tokens` is a write,
+  `read N tokens back` is a hit, and a miss says why: `no hit for N tokens (below the cost gate)` (raise the prefix
+  or lower `STRATA_LMCACHE_MIN_TOKENS`), `(no session for this prefix)` (the prompt tokens differ - another system
+  prompt, tokenizer or model build), `(saved with another engine configuration)` (the fingerprints differ - image
+  version, `KV`, `CONTEXT`, `VISION`, rope or a native switch), `(the store is not answering)` (the ZMQ data plane
+  is down while `/status` still answers), or `(not longer than the RAM tier's)`. Two engines must also use the same
+  `STRATA_LMCACHE_NAMESPACE`, `STRATA_LMCACHE_BYTES_PER_TOKEN` and image tag.
 * **A model name in the monitor that is not yours.** Two engines registered with the same `STRATA_LMCACHE_NAMESPACE`, or
   the namespace defaulted differently (the model's folder name) - set it explicitly to make the grouping certain.
 
