@@ -214,6 +214,7 @@ public:
         msgpack::Value reply;
         msgpack::Value ignored;
         std::string release_why;
+        std::string last_err;   // what the store said when it answered success=false (kept for the log below)
         bool success = false;
         // Five tries, a second and a half each: a prefetch from a slower tier lands in milliseconds, and a store that
         // will not serve the object is better treated as a miss than waited on (this runs before the prefill, holding
@@ -223,6 +224,9 @@ public:
             const msgpack::Value* ok = reply.find("success");
             success = ok && ok->b;
             if (!success) {
+                if (const msgpack::Value* e = reply.find("error"); e && !e->s.empty()) last_err = e->s;
+                else if (const msgpack::Value* m = reply.find("message"); m && !m->s.empty()) last_err = m->s;
+                else if (!why.empty()) last_err = why;
                 // The directory said the chunk was there and the prefetch could not read it - an object evicted after
                 // the lookup, or a write that never landed (the store's own log says "the specified key does not
                 // exist" once per try).  Ask again rather than retrying a read that cannot work: a refreshed lookup
@@ -255,7 +259,10 @@ public:
         }
         rpc_.call(Op::commit_retrieve, args, ignored, release_why, 1500);   // releases the read lock; not waited on
         if (!success) {
+            // The directory said the object is there and four prepares could not get it.  Keep what the store said:
+            // "success=false" alone cannot tell an eviction from a key/shape mismatch.
             why = "the store has the object but would not serve it";
+            if (!last_err.empty()) why += " (" + last_err + ")";
             return false;
         }
         present = false;

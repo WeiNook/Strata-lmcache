@@ -554,7 +554,9 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
         }
         if (best != nullptr) newest_cp = (int64_t(best->ids.size()) / chunk) * chunk;
         if (turn_end < settings_.head_every) {
-            // Shorter than one span: the turn's own end is the only head there is, and the old behaviour.
+            // Shorter than one span: the turn's own end is the only head there is, and the old behaviour.  A short
+            // conversation has few turns (it crosses the span in tens of them), so the writes it costs are bounded;
+            // the span rule is what keeps a 100 K conversation from writing 118 MB every turn.
             chosen = &image.live;
             head_end = turn_end;
         } else if (newest_cp >= chunk && (head_written == 0 || newest_cp - head_written >= settings_.head_every)) {
