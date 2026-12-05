@@ -487,10 +487,10 @@ void only_new_windows_are_sent() {
     check(back.kv.size() == grown.kv.size() && buffer_equals(back.kv[0].k, grown.parts[0][0]),
           "the K/V of the grown conversation came back");
 
-    // and publishing the same conversation again (nothing new) sends the record alone
+    // and publishing the same conversation again (nothing new) sends nothing at all
     const int steady = raw->puts;
     check(tier.publish(grown.image, grown.kv, grown.tokens, id, why), "an unchanged conversation publishes");
-    check(raw->puts - steady == 1, "with nothing new, only the record is rewritten");
+    check(raw->puts - steady == 0, "with nothing new nothing is rewritten: the head is already at this length");
 }
 
 // A prefix too short to pay for its own transfer is not published: below the gate nothing is written at all.
@@ -824,7 +824,7 @@ void a_long_file_prefix_is_shared_by_two_questions() {
 
     const int before = raw->puts;
     check(publish_ok(tier, b, id, "the second question", why), "the second question publishes");
-    check(raw->puts - before == 1, "only the head it shares with the file: its windows are already there");
+    check(raw->puts - before == 0, "nothing: the file's windows and its head are already there");
 
     SavedConversation back;
     check(tier.restore(b.tokens, id, back, {}, why), "the second question restores");
