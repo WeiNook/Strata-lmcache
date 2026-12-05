@@ -93,7 +93,8 @@ STRATA_LMCACHE_NAMESPACE=qwen3.8-flash-next      # what this model registers as;
 | `STRATA_LMCACHE_REPLACE_RAM` | `1`: the store takes the place of the in-process conversation cache - a finished conversation is published and not parked here. See "Do I still need the RAM tier?" | 0 |
 | `STRATA_LMCACHE_BYTES_PER_TOKEN` | the state's size per token, which fixes the object shape. Both ends of a namespace must use the same value, so changing it invalidates what is stored under it | 19531 (~19 KB, this geometry) |
 | `STRATA_LMCACHE_MIN_TOKENS` | the cost gate: a prefix shorter than this is not published (the transfer would cost more than the read it saves) | 8192 |
-| `STRATA_LMCACHE_HEAD_CHECKPOINTS` | how many of the conversation's checkpoints the *shared copy* keeps, newest first. A checkpoint's running state is ~118 MB on a large model and the engine keeps six by default, so this is most of a head's size; the older ones only serve branching inside one process, which the RAM tier covers. 0 keeps none, 64 keeps all | 1 |
+| `STRATA_LMCACHE_HEAD_CHECKPOINTS` | extra branch points the *shared head* carries besides its own running state, newest first. Each is ~118 MB on a large model, so 0 (what the container sets) keeps none and the head is just the state at its end; the older ones only serve branching inside one process, which the RAM tier covers. 0 keeps none, 64 keeps all | 1 |
+| `STRATA_LMCACHE_HEAD_EVERY` | one shared head per this many tokens. A head is ~118 MB of running state, so a head every turn fills a 16 GB store within a long conversation's hundred turns. With a span set, the head is written at the checkpoint nearest the span start, and a reader whose prefix falls between two heads resumes the newer one and recomputes at most one span. `0` restores the old every-turn behaviour | 16384 |
 
 Two things bite when the store is not on the default ports or not on the same network:
 
@@ -392,13 +393,18 @@ bytes of every RPC payload, so both can be re-verified against a new LMCache ver
   hold, or move the store to a bigger machine.
 * **Another instance does not reuse what this one published.** The monitor's "Shared cache" numbers are the store's
   whole view (its HTTP `/status`), not this engine's: they say nothing about whether this engine's ZMQ side reached
-  the store. Look in the engine's own log for `strata serve: shared cache:`. `published N tokens` is a write,
-  `read N tokens back` is a hit, and a miss says why: `no hit for N tokens (below the cost gate)` (raise the prefix
-  or lower `STRATA_LMCACHE_MIN_TOKENS`), `(no session for this prefix)` (the prompt tokens differ - another system
-  prompt, tokenizer or model build), `(saved with another engine configuration)` (the fingerprints differ - image
-  version, `KV`, `CONTEXT`, `VISION`, rope or a native switch), `(the store is not answering)` (the ZMQ data plane
-  is down while `/status` still answers), or `(not longer than the RAM tier's)`. Two engines must also use the same
-  `STRATA_LMCACHE_NAMESPACE`, `STRATA_LMCACHE_BYTES_PER_TOKEN` and image tag.
+  the store. Look in the engine's own log for `strata serve: shared cache:` and compare three lines:
+  * the writer's `head end=N key=AAAA/BBBB (turn=M every=K)` - where the head went and under which key.
+    `head skipped` means no checkpoint at that span (the windows still went); `head kept` means the span was
+    already written and nothing was sent;
+  * the reader's `head found at N ... (key=...)` (a hit, followed by `read N tokens back`), or
+    `no session for M tokens: P probes from A down to B (first key=..., last key=...)` (a miss, and how far it
+    walked - a span is 64 windows, so it walks up to `STRATA_LMCACHE_HEAD_EVERY`);
+  * both sides' `published ... id=<model>/<config>` and `no hit ... id=...`.
+  Equal keys and equal ids mean the store or the timing (the writer was still sending); a different key means the
+  prefix differs (another system prompt, tokenizer or model build); a different id means the two engines'
+  fingerprints differ (image version, `KV`, `CONTEXT`, `VISION`, rope, a native switch). Two engines must also use
+  the same `STRATA_LMCACHE_NAMESPACE` and `STRATA_LMCACHE_BYTES_PER_TOKEN`.
 * **A model name in the monitor that is not yours.** Two engines registered with the same `STRATA_LMCACHE_NAMESPACE`, or
   the namespace defaulted differently (the model's folder name) - set it explicitly to make the grouping certain.
 

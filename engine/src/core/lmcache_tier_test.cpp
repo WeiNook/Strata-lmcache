@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -63,6 +64,7 @@ void set_env(const char* name, const char* value) {
 void clear_all() {
     for (const char* n : {"STRATA_LMCACHE", "STRATA_LMCACHE_HTTP", "STRATA_LMCACHE_NAMESPACE",
                           "STRATA_LMCACHE_MIN_TOKENS", "STRATA_LMCACHE_BYTES_PER_TOKEN",
+                          "STRATA_LMCACHE_HEAD_CHECKPOINTS", "STRATA_LMCACHE_HEAD_EVERY",
                           "STRATA_LMCACHE_REPLACE_RAM"})
         set_env(n, nullptr);
 }
@@ -86,6 +88,7 @@ void settings_surface() {
         check(s.min_tokens == 8192, "the documented cost gate");
         check(s.bytes_per_token == 19531, "~19 KB per token at this geometry, as the default");
         check(!s.replace_ram, "the in-process cache stays the primary tier by default");
+        check(s.head_every == 16384, "one shared head per 16 K tokens by default");
         check(s.model.empty(), "no namespace given: the engine's model name is used later");
     }
     set_env("STRATA_LMCACHE_HTTP", "http://cache-host:9090");
@@ -97,20 +100,24 @@ void settings_surface() {
     set_env("STRATA_LMCACHE_MIN_TOKENS", "2048");
     set_env("STRATA_LMCACHE_BYTES_PER_TOKEN", "64");
     set_env("STRATA_LMCACHE_REPLACE_RAM", "1");
+    set_env("STRATA_LMCACHE_HEAD_EVERY", "4096");
     {
         const LmcacheSettings s = lmcache_settings();
         same(s.model, "qwen3.8-flash-next", "the namespace is what the store is told");
         check(s.replace_ram, "REPLACE_RAM hands the finished conversation to the store instead");
         check(s.min_tokens == 2048, "the cost gate is configurable");
         check(s.bytes_per_token == 64, "the object shape is configurable (a test geometry, here)");
+        check(s.head_every == 4096, "the head span is configurable");
     }
     // a hand-edited file must not be able to produce a nonsensical tier
     set_env("STRATA_LMCACHE_MIN_TOKENS", "12");
     set_env("STRATA_LMCACHE_BYTES_PER_TOKEN", "0");
+    set_env("STRATA_LMCACHE_HEAD_EVERY", "0");
     {
         const LmcacheSettings s = lmcache_settings();
         check(s.min_tokens == 256, "below one chunk the value is raised to it");
         check(s.bytes_per_token == 16, "a zero object shape is raised to the floor");
+        check(s.head_every == 0, "0 keeps a head every turn (the old behaviour)");
     }
     clear_all();
     set_env("STRATA_LMCACHE", "tcp://nas");
@@ -135,6 +142,7 @@ void info_lines() {
     has(line, "model=qwen38", "INFO carries the namespace");
     has(line, "min_tokens=8192", "INFO carries the cost gate");
     has(line, "per_token=19531", "INFO carries the object shape");
+    has(line, "head_every=16384", "INFO carries the head span");
     has(line, "replace_ram=0", "INFO says which tier is primary");
     s.replace_ram = true;
     has(lmcache_info_line(s, st), "replace_ram=1", "INFO follows the mode");
@@ -190,6 +198,10 @@ public:
     bool put_object(const std::vector<int32_t>& tokens, int64_t start, int64_t end, const void* data, size_t bytes,
                     std::string& why, const char* salt) override {
         ++puts;
+        // A head's key stream ends in "HEAD" (part_key_tokens); a window's in "PART".  Counting here lets a test see a
+        // head write without depending on object sizes.  Real token ids stay below the vocabulary, so no window is
+        // ever mistaken for one.
+        if (tokens.size() > 3 && uint32_t(tokens[3]) == 0x48454144u) ++head_puts;
         if (fail_put) { why = "the store refused the object"; return false; }
         if (bytes > object_bytes()) { why = "a record is larger than its object"; return false; }
         const std::string kind(salt ? salt : "");
@@ -219,7 +231,7 @@ public:
 
     // test knobs
     bool fail_open = false, fail_put = false, fail_get = false;
-    int puts = 0, gets = 0, offered = 0;
+    int puts = 0, gets = 0, offered = 0, head_puts = 0;
     int64_t max_end = 0;
     // (salt, start, the prefix the object belongs to)
     using ObjectKey = std::tuple<std::string, int64_t, uint64_t>;
@@ -1466,6 +1478,50 @@ int live(const std::string& endpoint) {
                 (long long) (st.restored_bytes >> 20), (long long) st.hits, (long long) st.failed, (long long) st.last_ms);
     return 0;
 }
+// One head per STRATA_LMCACHE_HEAD_EVERY tokens: a long conversation must not write 118 MB every turn, and a reader
+// whose prefix falls between two heads walks down to the newer one instead of missing the store entirely.
+void a_head_is_written_once_per_span() {
+    LmcacheSettings s = test_settings();
+    s.head_every = 16384;
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
+    FakeStore* raw = store.get();
+    LmcacheTier tier(s, std::move(store));
+    const SessionFileIdentity id{0xabcdef0123456789ull, 0x1111222233334444ull};
+    std::string why;
+
+    Session first = make_session(30000);
+    ConversationCheckpoint at16k = checkpoint(16384, 0x33);
+    at16k.ids.assign(first.tokens.begin(), first.tokens.begin() + 16384);
+    at16k.imgs.clear();
+    first.image.checkpoints.push_back(std::move(at16k));
+
+    check(publish_ok(tier, first, id, "span", why), "a 30 K conversation publishes");
+    check(raw->head_puts == 1, "one head, written at the 16 K span start");
+    const int puts_after_first = raw->puts;
+
+    // The next turn (31 K) is still inside the same span: no second 118 MB head.
+    Session grown = make_session(31000);
+    ConversationCheckpoint again = checkpoint(16384, 0x33);
+    again.ids.assign(grown.tokens.begin(), grown.tokens.begin() + 16384);
+    again.imgs.clear();
+    grown.image.checkpoints.push_back(std::move(again));
+    check(publish_ok(tier, grown, id, "span grown", why), "the 31 K turn publishes");
+    check(raw->head_puts == 1, "the head is not rewritten within one span");
+    check(raw->puts > puts_after_first, "the new windows are still sent");
+
+    // A reader at 31 K: the walk from 30,976 down finds the 16 K head and restores that span.
+    SavedConversation back;
+    check(tier.restore(grown.tokens, id, back, {}, why), "a prefix between two heads finds the newer one");
+    check(back.live.ids.size() == 16384, "the restored state is the span head, not the turn's end");
+    check(back.kv.size() == 2, "that span's K/V came back");
+
+    // A prefix past every head misses: the walk starts at its own end and stops one span lower.
+    Session far = make_session(48000);
+    SavedConversation none;
+    check(!tier.restore(far.tokens, id, none, {}, why), "a prefix past every head still misses");
+    check(why.find("no session") != std::string::npos, "and says the store has no session for it");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1490,6 +1546,7 @@ int main(int argc, char** argv) {
     a_refused_state_costs_one_object();
     the_head_keeps_only_the_newest_checkpoints();
     a_head_can_keep_no_checkpoints();
+    a_head_is_written_once_per_span();
     a_head_larger_than_one_object_is_split();
     a_window_larger_than_one_object_is_split();
     the_image_form_the_engine_publishes();

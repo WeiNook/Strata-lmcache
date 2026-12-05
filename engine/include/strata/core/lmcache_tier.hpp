@@ -46,6 +46,12 @@ struct LmcacheSettings {
     // are most of a head's size - and an older branch point is of little use to a reader that only ever resumes a
     // prefix.
     int64_t head_checkpoints = 1;     // STRATA_LMCACHE_HEAD_CHECKPOINTS: checkpoints the shared head keeps (0 = none, 64 = all)
+    // A head is ~118 MB of running state, and a conversation that grows by a few hundred tokens a turn would write a
+    // new one every turn - a hundred turns of a 30 K-token conversation is ~11 GB.  Shared, one head per this many
+    // tokens is enough: a reader whose prefix falls between two of them resumes the newer one and recomputes at most
+    // this much (a few seconds), instead of the whole prompt.  0 keeps the old behaviour (a head every turn).
+    // STRATA_LMCACHE_HEAD_EVERY.
+    int64_t head_every = 16384;
     int64_t min_tokens = 8192;      // STRATA_LMCACHE_MIN_TOKENS: shorter prefixes are not worth a transfer
     // STRATA_LMCACHE_REPLACE_RAM: the store takes the place of the in-process conversation cache.  A finished
     // conversation is published and NOT kept in this process's RAM, so several engines on one host stop each holding
@@ -121,14 +127,15 @@ private:
     struct Published {
         std::vector<int32_t> ids;   // the tokens the windows cover (the conversation's prefix at the last publish)
         int64_t windows = 0;
+        int64_t head_end = 0;       // the length the head was last written at (0: none yet)
         std::vector<uint8_t> layout;   // per window: 0 = one plain object, n = n parts (what the head was told)
     };
     int64_t published_windows(const std::vector<int32_t>& tokens, int64_t chunk) const;
     std::vector<uint8_t> published_layout(const std::vector<int32_t>& tokens, int64_t chunk) const;
+    int64_t head_end_of(const std::vector<int32_t>& tokens) const;
     void remember_published(const std::vector<int32_t>& tokens, int64_t windows, int64_t chunk,
-                            const std::vector<uint8_t>& layout);
+                            const std::vector<uint8_t>& layout, int64_t head_end);
     std::vector<Published> published_;   // the conversations in flight, least recently published first
-    bool noted_head_ = false;            // the checkpoint-trim notice is printed once per process
 
     LmcacheSettings settings_;
     std::unique_ptr<LmcacheStore> store_;

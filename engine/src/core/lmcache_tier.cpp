@@ -63,6 +63,9 @@ LmcacheSettings lmcache_settings() {
     // (~118 MB each on a large model): 700 MB rewritten on every turn.  The shared copy needs the live state; a reader
     // on another instance can branch from the newest checkpoint at best.
     s.head_checkpoints = env_int("STRATA_LMCACHE_HEAD_CHECKPOINTS", 1, 0, 64);
+    // One head per span: the store keeps a head's 118 MB of running state, so a long conversation must not write one
+    // every turn.  0 = every turn (the old behaviour); anything else must be a whole window at least.
+    s.head_every = env_int("STRATA_LMCACHE_HEAD_EVERY", 16384, 0, int64_t(1) << 22);
     // below 256 tokens there is no chunk to store, and a transfer of a few MB never pays for itself
     s.min_tokens = env_int("STRATA_LMCACHE_MIN_TOKENS", 8192, 256, int64_t(1) << 22);
     s.replace_ram = env_int("STRATA_LMCACHE_REPLACE_RAM", 0, 0, 1) != 0;
@@ -76,9 +79,9 @@ std::string lmcache_info_line(const LmcacheSettings& s, const LmcacheStats& st) 
         return b;
     }
     std::snprintf(b, sizeof b,
-                  "lmcache=on store=%s model=%s min_tokens=%lld per_token=%lld replace_ram=%d http=%s\n", s.rpc.c_str(),
-                  s.model.empty() ? "(model)" : s.model.c_str(), (long long) s.min_tokens,
-                  (long long) s.bytes_per_token, s.replace_ram ? 1 : 0, s.http.c_str());
+                  "lmcache=on store=%s model=%s min_tokens=%lld per_token=%lld head_every=%lld replace_ram=%d http=%s\n",
+                  s.rpc.c_str(), s.model.empty() ? "(model)" : s.model.c_str(), (long long) s.min_tokens,
+                  (long long) s.bytes_per_token, (long long) s.head_every, s.replace_ram ? 1 : 0, s.http.c_str());
     std::string out(b);
     std::snprintf(b, sizeof b,
                   "lmcache_state connected=%d published=%lld published_mib=%lld restored=%lld restored_mib=%lld "
@@ -528,46 +531,80 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
                      "is written in parts; STRATA_LMCACHE_BYTES_PER_TOKEN=%lld, and %lld would make it one object\n",
                      (long long) chunk, widest, object, (long long) settings_.bytes_per_token, (long long) need);
     }
-    // 2. the head: the conversation's tokens, checkpoints and running state, always enveloped (see put_body).
-    {
-        SavedConversation head = image;
-        for (ConversationKv& k : head.kv) {
-            k.k = ConversationBuffer{};
-            k.v = ConversationBuffer{};
-            k.k_scale = ConversationBuffer{};
-            k.v_scale = ConversationBuffer{};
-            k.pooled = ConversationBuffer{};
-            k.cells = 0;
-            k.pooled_rows = 0;
-        }
-        // The running state is what a head costs: ~118 MB for the live one plus ~118 MB per checkpoint, six by default.
-        // The shared copy needs the live state (a conversation cannot be continued without it) and the newest
-        // checkpoints; the older ones serve branching inside one process, which the RAM tier already covers.  Trimming
-        // them changes nothing about the reused prefix - only which branch points the store offers.
-        const int64_t keep = std::clamp<int64_t>(settings_.head_checkpoints, 0, 64);
-        if (int64_t(head.checkpoints.size()) > keep) {
-            const size_t drop = head.checkpoints.size() - size_t(keep);
-            if (!noted_head_) {
-                noted_head_ = true;
-                std::fprintf(stderr,
-                             "strata serve: shared cache: the head keeps the newest %lld of %lld checkpoints "
-                             "(STRATA_LMCACHE_HEAD_CHECKPOINTS=0 keeps none, 64 keeps all); the store gains the reused "
-                             "prefix, not every branch point\n",
-                             (long long) keep, (long long) head.checkpoints.size());
+    // 2. the head: the running state at a checkpoint-aligned length.  A head is ~118 MB and a conversation grows a few
+    //    hundred tokens a turn, so a head every turn fills the store within a long conversation's turns.  With
+    //    STRATA_LMCACHE_HEAD_EVERY (default 16 K) a head is written when the conversation crosses a multiple of that,
+    //    from the checkpoint the engine already keeps there: a reader between two heads resumes the newer one and
+    //    recomputes at most one span, instead of the whole prompt.  0 keeps the old every-turn behaviour.
+    int64_t head_written = head_end_of(tokens);
+    const int64_t turn_end = total * chunk;
+    int64_t head_end = turn_end;
+    const ConversationCheckpoint* chosen = &image.live;
+    if (settings_.head_every > 0) {
+        const int64_t span_end = (turn_end / settings_.head_every) * settings_.head_every;
+        if (span_end >= chunk && span_end < turn_end) {
+            const ConversationCheckpoint* best = nullptr;
+            for (const ConversationCheckpoint& c : image.checkpoints) {
+                const int64_t pos = int64_t(c.ids.size());
+                if (pos > span_end) continue;
+                if (best == nullptr || pos > int64_t(best->ids.size())) best = &c;
             }
-            head.checkpoints.erase(head.checkpoints.begin(), head.checkpoints.begin() + (std::ptrdiff_t) drop);
+            chosen = (best != nullptr && int64_t(best->ids.size()) >= chunk) ? best : nullptr;
+            if (chosen != nullptr) head_end = (int64_t(chosen->ids.size()) / chunk) * chunk;
         }
-        head.live.ids = image.live.ids;
-        head.live.ids.resize(size_t(total * chunk));   // what this publish covers, whole windows only
+    }
+    if (chosen == nullptr) {
+        // No checkpoint where the span starts: this turn adds windows only.  The publish after the engine takes a
+        // checkpoint there writes the head; until then a reader still gets the windows and recomputes the tail.
+        std::fprintf(stderr,
+                     "strata serve: shared cache: head skipped at turn=%lld (no checkpoint at or below %lld; every=%lld)\n",
+                     (long long) turn_end, (long long) ((turn_end / settings_.head_every) * settings_.head_every),
+                     (long long) settings_.head_every);
+    } else if (head_written == head_end) {
+        // This conversation already carries the head for this span: writing it again would send 118 MB for nothing.
+        std::fprintf(stderr, "strata serve: shared cache: head kept at %lld (turn=%lld, already written)\n",
+                     (long long) head_end, (long long) turn_end);
+    } else {
+        SavedConversation head;
+        head.geometry = image.geometry;
+        head.layer_lo = image.layer_lo;
+        head.layer_hi = image.layer_hi;
+        head.cvec = image.cvec;
+        head.live = *chosen;                        // the checkpoint's running state, not the turn's end
+        head.live.ids.resize(size_t(head_end));     // what this head covers, whole windows only
         for (auto it = head.live.imgs.begin(); it != head.live.imgs.end();)
-            it = it->start >= total * chunk ? head.live.imgs.erase(it) : it + 1;
-        const std::vector<int32_t> hkey = head_key_tokens(tokens, total * chunk, chunk);
+            it = it->start >= head_end ? head.live.imgs.erase(it) : it + 1;
+        // Optional branch points, for a reader that wants to fork rather than resume: the newest
+        // `head_checkpoints` at or below this head's end.  Each costs ~118 MB, so 0 (the container's setting) keeps
+        // none and the head is just the state at `head_end`.
+        const int64_t keep = std::clamp<int64_t>(settings_.head_checkpoints, 0, 64);
+        head.checkpoints.clear();
+        if (keep > 0) {
+            for (const ConversationCheckpoint& c : image.checkpoints) {
+                if (&c == chosen) continue;
+                if (int64_t(c.ids.size()) > head_end) continue;
+                head.checkpoints.push_back(c);
+            }
+            if (int64_t(head.checkpoints.size()) > keep)
+                head.checkpoints.erase(head.checkpoints.begin(),
+                                       head.checkpoints.begin() + std::ptrdiff_t(head.checkpoints.size() - keep));
+        }
+        // The per-window layout travels in the head, and a reader checks its size against the windows this head covers:
+        // a head at 16 K of a 30 K turn must carry 64 entries, not all 118.
+        std::vector<uint8_t> head_layout(layout.begin(), layout.begin() + std::ptrdiff_t(head_end / chunk));
+        std::vector<int32_t> hkey = head_key_tokens(tokens, head_end, chunk);
         int64_t parts = 0;
-        if (!put_record(*store_, head, nullptr, hkey, 0, chunk, chunk, 1, total * chunk, layout, nullptr, id, why, parts)) {
+        if (!put_record(*store_, head, nullptr, hkey, 0, chunk, chunk, 1, head_end, head_layout, nullptr, id, why, parts)) {
             ++stats_.failed;
             stats_.connected = false;
             return false;
         }
+        // The diagnostic both sides need: the length and the key the record was written under.  A reader's line
+        // carries the same two fields, so equal keys point at the store or the timing, different ones at the prefix.
+        std::fprintf(stderr, "strata serve: shared cache: head end=%lld key=%08x/%08x (turn=%lld every=%lld parts=%lld)\n",
+                     (long long) head_end, (unsigned) hkey[0], (unsigned) hkey[1], (long long) turn_end,
+                     (long long) settings_.head_every, (long long) parts);
+        head_written = head_end;
     }
     // 3. the windows the store does not hold yet.  Since a conversation only grows, the ones written by an earlier
     //    publish are still there: writing them again would send the whole state on every turn.
@@ -591,7 +628,7 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
         }
         ++written;
     }
-    remember_published(tokens, total, chunk, layout);
+    remember_published(tokens, total, chunk, layout, head_written);
     if (written > 0) {
         ++stats_.published;
         stats_.published_bytes += int64_t(written) * int64_t(store_->object_bytes());
@@ -618,8 +655,16 @@ std::vector<uint8_t> LmcacheTier::published_layout(const std::vector<int32_t>& t
     return {};
 }
 
+int64_t LmcacheTier::head_end_of(const std::vector<int32_t>& tokens) const {
+    for (auto it = published_.rbegin(); it != published_.rend(); ++it) {
+        if (it->ids.size() > tokens.size() || !std::equal(it->ids.begin(), it->ids.end(), tokens.begin())) continue;
+        return it->head_end;
+    }
+    return 0;
+}
+
 void LmcacheTier::remember_published(const std::vector<int32_t>& tokens, int64_t windows, int64_t chunk,
-                                     const std::vector<uint8_t>& layout) {
+                                     const std::vector<uint8_t>& layout, int64_t head_end) {
     const size_t held = std::min(tokens.size(), size_t(std::max<int64_t>(windows, 0) * chunk));
     for (auto it = published_.begin(); it != published_.end(); ++it) {
         // The same conversation, now as long or longer: the entry follows it rather than piling a second one up, so
@@ -628,12 +673,14 @@ void LmcacheTier::remember_published(const std::vector<int32_t>& tokens, int64_t
             if (held > it->ids.size()) it->ids.assign(tokens.begin(), tokens.begin() + (std::ptrdiff_t) held);
             it->windows = std::max(it->windows, windows);
             if (layout.size() >= size_t(it->windows)) it->layout = layout;
+            if (head_end > 0) it->head_end = head_end;
             return;
         }
     }
     Published entry;
     entry.ids.assign(tokens.begin(), tokens.begin() + (std::ptrdiff_t) held);
     entry.windows = windows;
+    entry.head_end = head_end;
     entry.layout = layout;
     published_.push_back(std::move(entry));
     // One instance serves several conversations at once (an agent's main thread, its subagents, another person's chat),
@@ -686,8 +733,17 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
     int64_t total = 0;
     std::vector<uint8_t> head_layout;   // per window: 0 = a plain object, n = n parts
     const int64_t want = (int64_t(tokens.size()) / chunk) * chunk;
-    for (int64_t end = want, tries = 0; end >= chunk && tries < 8; end -= chunk, ++tries) {
+    // Heads are written one per STRATA_LMCACHE_HEAD_EVERY tokens, so a prefix between two of them has to walk down to
+    // the newer head: probe as far back as one span, plus a few windows for a turn's tail.  Each probe is one lookup.
+    const int64_t span = settings_.head_every > 0
+                             ? std::clamp<int64_t>(settings_.head_every / chunk + 8, 8, 512)
+                             : 8;
+    int64_t probed = 0, found_end = 0, first_end = 0, last_end = 0;
+    std::vector<int32_t> first_key, last_key, found_key;
+    for (int64_t end = want, tries = 0; end >= chunk && tries < span; end -= chunk, ++tries) {
         const std::vector<int32_t> hkey = head_key_tokens(tokens, end, chunk);
+        if (probed == 0) { first_end = end; first_key = hkey; }
+        last_end = end; last_key = hkey; ++probed;
         Envelope probe;
         std::string first;
         if (!get_first(*store_, hkey, 0, chunk, chunk, 1, nullptr, -1, present, first, probe, why)) {
@@ -726,13 +782,30 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
             return false;
         }
         total = end / chunk;
+        found_end = end;
+        found_key = hkey;
         break;
     }
     if (!present || total <= 0) {
         stats_.connected = true;   // the store answered: it simply does not have this prefix
         why = "no session for this prefix";
+        // The same two fields a writer's line carries (length and key): equal keys point at the store or the timing,
+        // different ones at the prefix (another system prompt, tokenizer or model build).  This is the line that says
+        // "asked and missed" instead of "never asked".
+        std::fprintf(stderr,
+                     "strata serve: shared cache: no session for %lld tokens: %lld probes from %lld down to %lld "
+                     "(first key=%08x/%08x, last key=%08x/%08x)\n",
+                     (long long) tokens.size(), (long long) probed, (long long) first_end, (long long) last_end,
+                     (unsigned) (first_key.size() > 1 ? first_key[0] : 0),
+                     (unsigned) (first_key.size() > 1 ? first_key[1] : 0),
+                     (unsigned) (last_key.size() > 1 ? last_key[0] : 0),
+                     (unsigned) (last_key.size() > 1 ? last_key[1] : 0));
         return false;
     }
+    std::fprintf(stderr, "strata serve: shared cache: head found at %lld for %lld tokens (key=%08x/%08x, probes=%lld)\n",
+                 (long long) found_end, (long long) tokens.size(),
+                 (unsigned) (found_key.size() > 1 ? found_key[0] : 0),
+                 (unsigned) (found_key.size() > 1 ? found_key[1] : 0), (long long) probed);
     if (int64_t(head_layout.size()) != total) {
         stats_.connected = true;
         why = "the head does not describe the windows it covers";
@@ -807,7 +880,9 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
         }
     }
     out = std::move(image);
-    remember_published(tokens, total, chunk, head_layout);   // what is in the store is now known to be there
+    // What is in the store is now known to be there, and the head that answered is the one at this length: a later
+    // turn that lands in the same span must not write it again.
+    remember_published(tokens, total, chunk, head_layout, int64_t(total) * chunk);
     ++stats_.hits;
     stats_.restored += 1;
     stats_.restored_bytes += int64_t(out.bytes());
