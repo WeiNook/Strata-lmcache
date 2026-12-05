@@ -540,25 +540,33 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
     const int64_t turn_end = total * chunk;
     int64_t head_end = turn_end;
     const ConversationCheckpoint* chosen = &image.live;
+    int64_t newest_cp = 0;
     if (settings_.head_every > 0) {
-        const int64_t span_end = (turn_end / settings_.head_every) * settings_.head_every;
-        if (span_end >= chunk && span_end < turn_end) {
-            const ConversationCheckpoint* best = nullptr;
-            for (const ConversationCheckpoint& c : image.checkpoints) {
-                const int64_t pos = int64_t(c.ids.size());
-                if (pos > span_end) continue;
-                if (best == nullptr || pos > int64_t(best->ids.size())) best = &c;
-            }
-            chosen = (best != nullptr && int64_t(best->ids.size()) >= chunk) ? best : nullptr;
-            if (chosen != nullptr) head_end = (int64_t(chosen->ids.size()) / chunk) * chunk;
+        // The newest checkpoint at or below the turn's end.  Checkpoints sit where the engine's prompt cache puts them
+        // (`prompt-cache-root` + k * `prompt-cache-every`, 2048 + 16384 by default), not on our own multiples, so the
+        // head follows the checkpoint itself instead of an arithmetic boundary - an aligned span would pick the 2 K
+        // checkpoint and reuse almost nothing.
+        const ConversationCheckpoint* best = nullptr;
+        for (const ConversationCheckpoint& c : image.checkpoints) {
+            const int64_t pos = int64_t(c.ids.size());
+            if (pos > turn_end) continue;
+            if (best == nullptr || pos > int64_t(best->ids.size())) best = &c;
+        }
+        if (best != nullptr) newest_cp = (int64_t(best->ids.size()) / chunk) * chunk;
+        if (newest_cp >= chunk && (head_written == 0 || newest_cp - head_written >= settings_.head_every)) {
+            chosen = best;
+            head_end = newest_cp;
+        } else {
+            chosen = nullptr;   // that checkpoint is inside the span this conversation already carries
         }
     }
     if (chosen == nullptr) {
-        // No checkpoint where the span starts: this turn adds windows only.  The publish after the engine takes a
-        // checkpoint there writes the head; until then a reader still gets the windows and recomputes the tail.
+        // No checkpoint past the span this conversation already covers: this turn adds windows only.  The publish
+        // after the engine takes the next checkpoint writes the head; until then a reader still gets the windows.
         std::fprintf(stderr,
-                     "strata serve: shared cache: head skipped at turn=%lld (no checkpoint at or below %lld; every=%lld)\n",
-                     (long long) turn_end, (long long) ((turn_end / settings_.head_every) * settings_.head_every),
+                     "strata serve: shared cache: head skipped at turn=%lld (newest checkpoint %lld, head already at "
+                     "%lld; every=%lld)\n",
+                     (long long) turn_end, (long long) newest_cp, (long long) head_written,
                      (long long) settings_.head_every);
     } else if (head_written == head_end) {
         // This conversation already carries the head for this span: writing it again would send 118 MB for nothing.

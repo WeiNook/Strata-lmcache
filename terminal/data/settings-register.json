@@ -17520,7 +17520,7 @@
    "reads": [
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 310,
+     "line": 311,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17738,11 +17738,11 @@
    "engine_sets": [
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 81
+     "line": 82
     },
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 122
+     "line": 123
     }
    ],
    "engine_defaults": [],
@@ -17788,11 +17788,11 @@
    "engine_sets": [
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 100
+     "line": 101
     },
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 113
+     "line": 114
     }
    ],
    "engine_defaults": [],
@@ -17844,8 +17844,8 @@
    "first_commit": "cee5086a3b",
    "first_date": "2026-11-29",
    "since": null,
-   "last_commit": "cee5086a3b",
-   "last_date": "2026-11-29",
+   "last_commit": "f9756a640f",
+   "last_date": "2026-12-05",
    "status": "opt-in",
    "owner": "",
    "note": "checkpoints the shared head keeps, newest first (default 1, 0 = none): a checkpoint's running state is ~118 MB and the engine keeps six, so this is most of a turn's publish; older branch points only serve branching inside one process",
@@ -17871,11 +17871,11 @@
    "engine_sets": [
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 102
+     "line": 103
     },
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 114
+     "line": 115
     }
    ],
    "engine_defaults": [],
@@ -17886,11 +17886,11 @@
     "docs/LMCACHE.md:97",
     "docs/LMCACHE.md:402"
    ],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "f9756a640f",
+   "first_date": "2026-12-05",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "f9756a640f",
+   "last_date": "2026-12-05",
    "status": "opt-in",
    "owner": "core",
    "note": "one shared head per this many tokens (default 16384, 0 = a head every turn): a head is ~118 MB of running state, so a head every turn fills a 16 GB store within a long conversation; a reader between two heads resumes the newer one and recomputes at most one span",
@@ -17916,7 +17916,7 @@
    "engine_sets": [
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 93
+     "line": 94
     }
    ],
    "engine_defaults": [],
@@ -17961,11 +17961,11 @@
    "engine_sets": [
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 99
+     "line": 100
     },
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 112
+     "line": 113
     }
    ],
    "engine_defaults": [],
@@ -18006,7 +18006,7 @@
    "engine_sets": [
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 98
+     "line": 99
     }
    ],
    "engine_defaults": [],
@@ -18051,7 +18051,7 @@
    "engine_sets": [
     {
      "file": "engine/src/core/lmcache_tier_test.cpp",
-     "line": 101
+     "line": 102
     }
    ],
    "engine_defaults": [],
