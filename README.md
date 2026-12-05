@@ -58,9 +58,10 @@ Two instances on one host, one store. The engine image is built from `tools/dock
 docker build -f tools/lmcache/store.Dockerfile -t lmcache-cpu:0.5.7-df tools/lmcache
 docker run -d --name lmcache --restart unless-stopped --network host --shm-size=8g \
   -e LMCACHE_DISABLE_BANNER=1 -e LMCACHE_HTTP_PORT=8086 \
+  -v /srv/strata-l2:/l2 \
   lmcache-cpu:0.5.7-df --port 8085 --http-port 8086 --http-host 0.0.0.0 \
   --l1-size-gb 16 --eviction-policy LRU \
-  --l1-write-ttl-seconds 900 --l1-read-ttl-seconds 3600
+  --l2-adapter '{"type":"fs","base_path":"/l2"}'
 
 # 2. two engines: same /data and store; different PRESET / PORT / -p / --gpus
 for i in 7 8; do
@@ -90,6 +91,11 @@ host's address, not `127.0.0.1`.
 
 LMCache 0.5.7 (CPU) with the two flags the engine's data plane needs. It reports `/status` on the HTTP port (the
 Monitor reads it) and speaks ZMQ on the data port; `--shm-size` must be at least `--l1-size-gb`.
+
+The `--l2-adapter` line keeps the cache on disk (`/srv/strata-l2`), so a restarted store - or the next morning - still
+answers for what it wrote before; without it the pool lives only as long as the container. The filesystem adapter has no
+capacity of its own, so size that volume for the conversations you want to keep, and prune it only while the store is
+stopped (see `docs/LMCACHE.md`).
 
 **Shared-cache settings**
 

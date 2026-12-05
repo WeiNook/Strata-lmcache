@@ -30,8 +30,11 @@ constexpr int64_t kChunkTokens = 256;
 constexpr int64_t kObjectSlackBytesPerToken = 64;
 
 
-// What a lookup's answer means: LMCache answers per chunk (an array of counts) or with a count/flag; anything non-zero
-// is "the store thinks it has this chunk".
+// What a lookup's answer means.  In 0.5.7 the reply is the operation id echoed back (8), not a hit count: `lookup`
+// only *submits* a prefetch job under the key's request_id, and the job's own answer comes from
+// query_prefetch_status.  So this can say "the store answered", never "the object is here" - the check after a failed
+// prepare_retrieve is what decides a miss.  Older/different builds may answer with counts, which is why the shapes are
+// still understood.
 bool lookup_hit(const msgpack::Value& v) {
     if (v.kind == msgpack::Value::Kind::array) {
         for (const auto& e : v.arr) {
@@ -216,7 +219,8 @@ public:
         std::string release_why;
         std::string last_err;   // what the store said when it answered success=false (kept for the log below)
         bool success = false;
-        // Five tries, a second and a half each: a prefetch from a slower tier lands in milliseconds, and a store that
+        bool absent = false;    // the prefetch job itself answered "no chunks": a miss, not a refusal
+        // Four tries, a second and a half each: a prefetch from a slower tier lands in milliseconds, and a store that
         // will not serve the object is better treated as a miss than waited on (this runs before the prefill, holding
         // the connection's lock).
         for (int attempt = 0; attempt < 4 && !success; ++attempt) {
@@ -227,16 +231,18 @@ public:
                 if (const msgpack::Value* e = reply.find("error"); e && !e->s.empty()) last_err = e->s;
                 else if (const msgpack::Value* m = reply.find("message"); m && !m->s.empty()) last_err = m->s;
                 else if (!why.empty()) last_err = why;
-                // The directory said the chunk was there and the prefetch could not read it - an object evicted after
-                // the lookup, or a write that never landed (the store's own log says "the specified key does not
-                // exist" once per try).  Ask again rather than retrying a read that cannot work: a refreshed lookup
-                // either finds it or turns the answer into the miss it is.
-                if (!rpc_.call(Op::lookup, lookup_args, hit, why, 1500)) return lost("the store did not answer", why);
-                if (!lookup_hit(hit)) {
-                    present = false;
-                    return true;
+                // `lookup` above only queued the prefetch; ask the job what it found.  Zero means the chunk was never
+                // there (another instance's conversation, a deleted object after a restart, a cold store): that is a
+                // miss and the caller should prefill, not retry a read that cannot work.  A count means the bytes do
+                // exist and the prepare failed for another reason - a shape or key mismatch - which is worth retrying
+                // and worth reporting if it persists.
+                int64_t chunks = 0;
+                const bool told = prefetch_chunks(key.request_id, chunks, why);
+                if (told && chunks <= 0) {
+                    absent = true;
+                    break;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::this_thread::sleep_for(std::chrono::milliseconds(told ? 50 : 20));
             }
         }
         if (success) {
@@ -258,6 +264,11 @@ public:
             }
         }
         rpc_.call(Op::commit_retrieve, args, ignored, release_why, 1500);   // releases the read lock; not waited on
+        if (absent) {
+            present = false;   // the job found nothing to prefetch: the same answer as an empty store
+            why.clear();
+            return true;
+        }
         if (!success) {
             // The directory said the object is there and four prepares could not get it.  Keep what the store said:
             // "success=false" alone cannot tell an eviction from a key/shape mismatch.
@@ -282,6 +293,19 @@ private:
         why += " (the connection was dropped; the store is tried again in 30 s)";
         error_ = why;
         return false;
+    }
+
+    // What the prefetch job a lookup submitted has found.  `true` + `chunks` when the store answered with a count
+    // (0 = nothing for this prefix), `false` while it is still running or when the answer cannot be read.
+    bool prefetch_chunks(const std::string& request_id, int64_t& chunks, std::string& why) {
+        msgpack::Writer w;
+        w.str(request_id);
+        std::vector<std::string> args{std::string(w.bytes().begin(), w.bytes().end())};
+        msgpack::Value reply;
+        const bool asked = rpc_.call(Op::query_prefetch_status, args, reply, why, 1000);
+        chunks = 0;
+        if (!asked) return false;
+        return reply.as_int(chunks);
     }
 
     CacheKey make_key(const std::vector<int32_t>& tokens, int64_t start, int64_t end, const char* salt = "") const {

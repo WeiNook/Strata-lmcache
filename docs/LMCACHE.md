@@ -217,7 +217,9 @@ exists: nothing will ever read it again. Three things keep that bounded:
 * `STRATA_LMCACHE_HEAD_CHECKPOINTS=0` - the head is the live state only (112 MB against 225 MB with one checkpoint);
 * the store's LRU drops them first, because they are the objects nothing ever reads - so a size that fits the working set
   (`--l1-size-gb 16-32`) is enough, and the windows of the live conversations survive;
-* `--l1-write-ttl-seconds 900` removes a head that nobody read within 15 minutes even when the store is not full.
+* a pool sized for the working set, and a store that stays up: those are the only two things that decide whether an
+  object is still there (the `--l1-*-ttl-seconds` flags are the lifetimes of the store's internal write/read *locks*,
+  not of objects - see [Keeping the cache across a restart](#keeping-the-cache-across-a-restart-and-overnight)).
 
 They cannot be deleted by the engine: the data plane the engine speaks (register, prepare/commit store, lookup,
 prepare/commit retrieve) has no delete, and LMCache keeps the first object it was given for a key. Deleting the
@@ -308,7 +310,7 @@ same bytes still live somewhere on the host.  What the two tiers differ in is *w
 | where | inside the engine's process | in the store's process, on the same host's RAM |
 | a restore costs | the buffers are handed back, then uploaded to VRAM: **~0.1 s** for 1.2 GB | the VRAM upload, plus serialize + hash, a TCP round trip and a validating parse: **~2-4 s** for 1.2 GB |
 | who can use it | this instance only | every instance of this model, and this one after a restart |
-| eviction | LRU against its byte budget and slot count | LRU against the pool, plus write/read TTLs (600 s / 300 s by default) |
+| eviction | LRU against its byte budget and slot count | LRU against the pool; the `--l1-*-ttl-seconds` flags are lock lifetimes, not object lifetimes |
 | a miss costs | nothing | one object fetch, unless the cost gate refuses the attempt first |
 
 So the RAM tier is what makes *this instance's next message* fast, and the store is what makes *another instance's*
@@ -353,6 +355,54 @@ One hard edge, when `REPLACE_RAM` is **not** set: publishing is driven by **evic
 is exactly what fills the store.  Setting it to 0 (`--conversation-cache-mib 0`) removes the evictions entirely, and
 then nothing is ever published and the store would only ever be read (that is what `REPLACE_RAM=1` exists for: it
 publishes the capture itself, with no RAM tier involved).
+
+## Keeping the cache across a restart (and overnight)
+
+The store holds its objects in the store process's own memory (the L1 pool). Nothing about a *quiet* store deletes
+them: `--l1-write-ttl-seconds` and `--l1-read-ttl-seconds` are the lifetimes of the store's internal write/read *locks*,
+not of the objects, and an object nobody reads again still sits there until the pool fills and LRU takes it. What
+empties the cache is a **restart** - `docker restart`, a host reboot, an image update, an OOM kill - and then the first
+request of the morning recomputes everything.
+
+Two things keep it:
+
+**1. Leave the store running.** `--restart unless-stopped` covers a crash; a host reboot brings the container back but
+not its memory.
+
+**2. Give it an L2 tier on disk.** This survives restarts and lets the container be recreated freely:
+
+```bash
+mkdir -p /srv/strata-l2
+docker run -d --name lmcache --restart unless-stopped --network host --shm-size=8g \
+  -e LMCACHE_DISABLE_BANNER=1 -e LMCACHE_HTTP_PORT=8086 \
+  -v /srv/strata-l2:/l2 \
+  lmcache-cpu:0.5.7-df --port 8085 --http-port 8086 --http-host 0.0.0.0 \
+  --l1-size-gb 16 --eviction-policy LRU \
+  --l2-adapter '{"type":"fs","base_path":"/l2"}'
+```
+
+Every committed object is written to `/l2` as well as to memory, and the directory is indexed at startup, so a
+restarted store still answers for what it wrote the day before. Measured with the engine's own wire client and 5 MB
+objects: a publish costs **+17%** (100 MB in 502 ms against 430 ms), a cold read from disk is **~70 ms per object**
+(~70 MB/s), and once read the objects are back in L1 where the usual ~40 ms applies. The store's log says the adapter is
+in use:
+
+```
+LMCache INFO: Initialized FSL2Adapter with base_path=/l2 (...)
+```
+
+Sizing: the windows are ~5 MB per 256 tokens (~20 MB per 1K tokens), so a 200 K-token conversation is ~4 GB, plus ~112 MB
+per head. Put `/l2` on a volume with room for the conversations you want to keep warm, not on the models' partition.
+(`tools/lmcache/l2_probe.cpp` is what measured this: it writes N objects through the engine's own client, exits, and
+reads them back after a restart.)
+
+**The filesystem adapter declares no capacity**, so the store's eviction controller skips it and `/l2` grows until the
+disk does. Bound it deliberately:
+
+* keep it on a dedicated volume, and
+* prune it **while the store is stopped** - `docker stop lmcache && find /srv/strata-l2 -type f -mtime +14 -delete`,
+  then start it: the index is rebuilt from what is left. Deleting files under a *running* store leaves index entries
+  whose bytes are gone, and those keys answer `the store has the object but would not serve it` until the next restart.
 
 ## In the monitor
 
