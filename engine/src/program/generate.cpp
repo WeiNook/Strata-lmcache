@@ -13671,10 +13671,20 @@ int main(int argc, char** argv) {
                 [] { strata::core::spill_detail::lower_thread_priority(); });
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) { share_writer->push(std::move(v)); });
         }
+        // The shared tier's writer holds every image it has finished, exactly as the SSD writer does - but nothing takes
+        // them back (there is no "still in RAM, take it as it is" restore from the store), so they have to be freed here.
+        // Without this one image per published response (700 MB at 19 K tokens) stays resident for the life of the
+        // process: four instances that had published a few hundred times were holding 110-180 GB each.
+        auto share_reclaim = [&]() -> size_t {
+            if (!share_writer) return 0;
+            size_t n = 0;
+            for (auto& d : share_writer->take_done()) n += d.item.bytes();
+            return n;
+        };
         // the writer's written images, freed here (they are on the SSD tier); the bytes freed
         auto spill_reclaim = [&]() -> size_t {
-            if (!spill_writer) return 0;
-            size_t n = 0;
+            size_t n = share_reclaim();
+            if (!spill_writer) return n;
             for (auto& d : spill_writer->take_done()) n += d.item.bytes();
             return n;
         };
@@ -13987,6 +13997,7 @@ int main(int argc, char** argv) {
                         kept = conversations.put(std::move(keep), held);
                     }
                     share_writer->push(std::move(image));
+                    share_reclaim();   // the previous image the writer finished: its RAM goes back now, not at the next turn
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
                     if (conversations.enabled()) {
                         // The same line the plain park prints: the Monitor's Conversation cache card is built from it
