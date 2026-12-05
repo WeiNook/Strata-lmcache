@@ -74,7 +74,11 @@ The image's entrypoint already passes both of these, but if you start the server
 * `--supported-transfer-mode engine_driven` - without it the server only assembles `lmcache_driven`, and every
   registration comes back `operation_not_enabled`.
 
-`--shm-size` is not optional either: the L1 pool lives in shared memory, and docker's 64 MB default fails at startup.
+`--shm-size` matters when you ask for the sparse pool: with `--shm-name lmcache-l1` the L1 pool becomes a file in
+`/dev/shm` that grows as objects arrive, so `--shm-size` must be at least `--l1-size-gb` (the server checks this at
+startup and falls back to an eagerly committed buffer otherwise). Without `--shm-name` the pool is one anonymous buffer
+that is committed in full at startup, and `--shm-size` is irrelevant - but the store then needs `--l1-size-gb` of free
+RAM from the first second.
 On 麒麟 V10 (kernel 4.19) the io_uring paths are unavailable and the store falls back to `posix` I/O on its own; the
 L1 tier is RAM, so this only affects optional disk tiers.
 
@@ -436,11 +440,16 @@ bytes of every RPC payload, so both can be re-verified against a new LMCache ver
   `Exception in thread mq-server-thread` in `docker logs lmcache`; restart the store.
 * **`operation_not_enabled` on registration.** The server was started without
   `--supported-transfer-mode engine_driven` (see above).
-* **Startup fails inside the store on the L1 pool.** Two causes, both worth checking: `--shm-size` smaller than
-  `--l1-size-gb` (the pool lives in shared memory), and `--l1-size-gb` larger than the host's RAM - the pool is
-  allocated eagerly at startup, so a 48 GB pool on a 16 GB machine dies with
-  `can't allocate memory: you tried to allocate 51539611648 bytes` (`Error code 12`). Size it to what the host can
-  hold, or move the store to a bigger machine.
+* **Startup fails inside the store on the L1 pool.** `--l1-size-gb` larger than the host's RAM. Without `--shm-name`
+  the pool is an anonymous buffer that is allocated *and zero-filled* at startup, so a 48 GB pool on a 16 GB machine
+  dies with `can't allocate memory: you tried to allocate 51539611648 bytes` (`Error code 12`). Size it to what the
+  host can hold, or hand it to `/dev/shm` instead (next bullet).
+* **The pool is committed at startup, or grows on demand.** Default (`--shm-name` empty): the whole `--l1-size-gb` is
+  touched at startup, so the store's RSS equals the pool from the first second and `--shm-size` is irrelevant. With
+  `--shm-name lmcache-l1`: the pool is a sparse file in `/dev/shm` that fills as objects arrive (process RSS stays
+  small), and then `--shm-size` must be at least `--l1-size-gb` - otherwise the server logs
+  `Insufficient /dev/shm capacity ... Disabling SHM` and falls back to the eager form. Either way the RAM is the same
+  once the pool is full; the choice is whether you pay for it at boot or as it fills.
 * **Another instance does not reuse what this one published.** The monitor's "Shared cache" numbers are the store's
   whole view (its HTTP `/status`), not this engine's: they say nothing about whether this engine's ZMQ side reached
   the store. Look in the engine's own log for `strata serve: shared cache:` and compare three lines:

@@ -39,8 +39,11 @@ EXPOSE 5555 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s \
     CMD python -c "import os,sys,urllib.request; p=os.environ.get('LMCACHE_HTTP_PORT','8080'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+p+'/healthcheck', timeout=4).status == 200 else 1)"
 
-# The L1 pool is shared memory: docker's 64 MB default makes the server fail at startup, so always run with
-#   --shm-size=8g   (size it above --l1-size-gb)
+# The L1 pool is `--l1-size-gb` of RAM.  Default (no --shm-name): one anonymous buffer, committed and zero-filled at
+# startup, so the store needs that much free RAM from the first second - docker's 64 MB /dev/shm default does not
+# apply to it.  With --shm-name lmcache-l1: a sparse file in /dev/shm that grows as objects arrive, and then
+#   --shm-size must be at least --l1-size-gb
+# (the server checks it and falls back to the eager form when it is smaller).
 #
 # The entrypoint passes --transport zmq --supported-transfer-mode engine_driven itself, because forgetting the second
 # one makes every registration fail; append arguments to change anything else (the last value of a flag wins):

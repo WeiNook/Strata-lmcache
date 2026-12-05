@@ -90,7 +90,9 @@ host's address, not `127.0.0.1`.
 **Running the store**
 
 LMCache 0.5.7 (CPU) with the two flags the engine's data plane needs. It reports `/status` on the HTTP port (the
-Monitor reads it) and speaks ZMQ on the data port; `--shm-size` must be at least `--l1-size-gb`.
+Monitor reads it) and speaks ZMQ on the data port. The L1 pool takes `--l1-size-gb` of RAM: by default it is committed
+in full at startup; with `--shm-name lmcache-l1` it is a sparse `/dev/shm` file that grows as objects arrive, and then
+`--shm-size` must be at least `--l1-size-gb`.
 
 The `--l2-adapter` line keeps the cache on disk (`/srv/strata-l2`), so a restarted store - or the next morning - still
 answers for what it wrote before; without it the pool lives only as long as the container. The filesystem adapter has no
