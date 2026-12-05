@@ -553,7 +553,11 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
             if (best == nullptr || pos > int64_t(best->ids.size())) best = &c;
         }
         if (best != nullptr) newest_cp = (int64_t(best->ids.size()) / chunk) * chunk;
-        if (newest_cp >= chunk && (head_written == 0 || newest_cp - head_written >= settings_.head_every)) {
+        if (turn_end < settings_.head_every) {
+            // Shorter than one span: the turn's own end is the only head there is, and the old behaviour.
+            chosen = &image.live;
+            head_end = turn_end;
+        } else if (newest_cp >= chunk && (head_written == 0 || newest_cp - head_written >= settings_.head_every)) {
             chosen = best;
             head_end = newest_cp;
         } else {
