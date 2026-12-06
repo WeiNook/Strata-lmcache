@@ -49,3 +49,20 @@ Two consequences worth following up in the engine:
 
 `STRATA_LMCACHE_HEAD_CHECKPOINTS=0` (what the first version of the vast template used) keeps no checkpoints in the
 head at all; the default is 1 and the template now defaults to it.
+
+## The same box, `STRATA_LMCACHE_HEAD_EVERY=0`: cross-instance reuse works
+
+`head_every=0` takes the branch the fix now makes automatic (head at the turn's end, no checkpoint needed).  Same ~27 K
+token prompt on both engines, `a` first:
+
+```
+a: shared cache: head end=26880 key=0eb4aab0/2795b650 (turn=26880 every=0 parts=24)
+b: shared cache: head found at 26880 for 26945 tokens (key=0eb4aab0/2795b650, probes=1)
+b: shared cache: read 26880 tokens back in 4945.4 ms (this prompt starts with 26880 of them)
+b: conversation cache: restored 26880 tokens (live) in 89.6 ms
+b: lmcache_state connected=1 published=0 restored=1 restored_mib=476 hit=1 miss=0 rejected=0 failed=0
+```
+
+The request that took 15.2 s cold (engine `a`) took 6.4 s on engine `b`, with 26880 of 26945 tokens read from the
+store instead of recomputed.  That is the first run in this exercise where one engine reused another's work, and it
+confirms the diagnosis: the missing piece was the head, never the prefix.
