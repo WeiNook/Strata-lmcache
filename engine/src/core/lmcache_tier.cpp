@@ -448,6 +448,11 @@ bool get_record(LmcacheStore& store, const std::vector<int32_t>& tokens, int64_t
 LmcacheTier::LmcacheTier(LmcacheSettings settings, std::unique_ptr<LmcacheStore> store)
     : settings_(std::move(settings)), store_(std::move(store)) {
     stats_.enabled = enabled();
+    // One line per probe (length + key).  A miss then compares directly with the writer's "head end=N key=a/b" line:
+    // equal keys at the same length mean the prefix is the same and the object is what is missing; different keys mean
+    // the prompt itself differs before that length, which no amount of caching can fix.
+    const char* trace = std::getenv("STRATA_LMCACHE_TRACE");
+    trace_keys_ = trace != nullptr && *trace != '\0' && std::string(trace) != "0";
 }
 
 LmcacheTier::~LmcacheTier() = default;
@@ -771,6 +776,9 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
             stats_.connected = false;
             return false;
         }
+        if (trace_keys_)
+            std::fprintf(stderr, "strata serve: shared cache: probe end=%lld key=%08x/%08x hit=%d\n",
+                         (long long) end, (unsigned) hkey[0], (unsigned) hkey[1], present ? 1 : 0);
         if (!present) continue;
         // The length travels in the envelope, so a state no longer than what this request already holds is refused
         // after ONE object (5 MB at this geometry) instead of the whole head (112 MB): the RAM tier wins its turn

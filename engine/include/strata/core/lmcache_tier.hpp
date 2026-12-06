@@ -137,6 +137,7 @@ private:
                             const std::vector<uint8_t>& layout, int64_t head_end);
     std::vector<Published> published_;   // the conversations in flight, least recently published first
 
+    bool trace_keys_ = false;            // STRATA_LMCACHE_TRACE: one line per probe, to compare with a writer's head key
     LmcacheSettings settings_;
     std::unique_ptr<LmcacheStore> store_;
     LmcacheStats stats_;

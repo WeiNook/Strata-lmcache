@@ -450,7 +450,19 @@ bytes of every RPC payload, so both can be re-verified against a new LMCache ver
   small), and then `--shm-size` must be at least `--l1-size-gb` - otherwise the server logs
   `Insufficient /dev/shm capacity ... Disabling SHM` and falls back to the eager form. Either way the RAM is the same
   once the pool is full; the choice is whether you pay for it at boot or as it fills.
-* **Another instance does not reuse what this one published.** The monitor's "Shared cache" numbers are the store's
+* **Another instance does not reuse what this one published.** Set `STRATA_LMCACHE_TRACE=1` and a miss prints one line
+  per probe - the length and the key it was looked up under:
+
+  ```
+  strata serve: shared cache: probe end=19200 key=050e0e61/bfc992f1 hit=0
+  ```
+
+  Compare it with the writer's line for the same length (`head end=19200 key=050e0e61/bfc992f1`):
+  **the same key** means the two prompts share that prefix and the object is what is missing (evicted, never committed,
+  or still being written); **a different key** means the prompts already differ before that token, so the prefix is not
+  cacheable across the two - a different system prompt, tool list, working directory or timestamp in the client's
+  preamble. The same two keys are on the always-on miss line (`first key=... last key=...`), just without the lengths.
+  The monitor's "Shared cache" numbers are the store's
   whole view (its HTTP `/status`), not this engine's: they say nothing about whether this engine's ZMQ side reached
   the store. Look in the engine's own log for `strata serve: shared cache:` and compare three lines:
   * the writer's `head end=N key=AAAA/BBBB (turn=M every=K)` - where the head went and under which key.
