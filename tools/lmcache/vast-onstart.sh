@@ -13,6 +13,16 @@ exec > >(tee -a /data/logs/onstart.log) 2>&1
 
 step() { echo "[onstart $(date +%H:%M:%S)] $*"; }
 
+# The container's own disk is the NVMe; /data on these hosts is a loop image (556 MB/s against 3.1 GB/s), so the model
+# files belong on the former.  Done before the first download, so nothing is ever copied twice; a second start finds the
+# link and skips it.
+if [ ! -L /data/Strata-data ]; then
+  mkdir -p /models
+  [ -d /data/Strata-data ] && cp -a /data/Strata-data/. /models/Strata-data/ && rm -rf /data/Strata-data
+  mkdir -p /models/Strata-data
+  ln -sfn /models/Strata-data /data/Strata-data
+fi
+
 step "host: $(nproc) cpus, $(awk '/MemTotal/{printf "%.0f", $2/1048576}' /proc/meminfo) GiB RAM"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/[onstart] gpu /'
 
@@ -45,14 +55,14 @@ engine() {   # port preset gpu
       STRATA_ROUTE_TAIL_SKIP=7 \
       STRATA_LMCACHE=tcp://127.0.0.1:8085 STRATA_LMCACHE_HTTP=http://127.0.0.1:8086 \
       STRATA_LMCACHE_NAMESPACE="${NS:-strata}" \
-      STRATA_LMCACHE_HEAD_CHECKPOINTS="${HEAD_CHECKPOINTS:-1}" STRATA_LMCACHE_HEAD_EVERY="${HEAD_EVERY:-0}" \
+      STRATA_LMCACHE_HEAD_CHECKPOINTS="${HEAD_CHECKPOINTS:-1}" STRATA_LMCACHE_HEAD_EVERY="${HEAD_EVERY:-16384}" \
       STRATA_LMCACHE_REPLACE_RAM=1 STRATA_LMCACHE_TRACE="${TRACE:-1}" \
       nohup /opt/strata/entrypoint.sh run > "/data/logs/strata-$1.log" 2>&1 &
 }
 
 step "engine 8087 on gpu 0 (model ${MODEL:-<recommended>}, context ${CONTEXT:-32768})"
 engine 8087 a 0
-for i in $(seq 1 360); do curl -sf http://127.0.0.1:8087/health >/dev/null && break; sleep 5; done
+for i in $(seq 1 1080); do curl -sf http://127.0.0.1:8087/health >/dev/null && break; sleep 5; done
 step "8087 health: $(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8087/health)"
 tail -5 /data/logs/strata-8087.log 2>/dev/null | sed 's/^/[8087] /'
 
