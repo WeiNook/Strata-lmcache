@@ -43,7 +43,13 @@ ARG BUILD_INKLING=1
 # Ling-3.2-Air (strata-ling32): off until it is released; it is built for the architectures of CUDA_ARCHITECTURES that are 75 or newer (Turing runs the SIMT kernels; the tensor-core paths are sm_80+)
 ARG BUILD_LING32=0
 ARG ENGINE_VERSION=
-RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r terminal/requirements.txt -r terminal/requirements-build.txt
+# Where this stage's Python packages come from (the default is PyPI, which pip would use anyway). A build host that
+# cannot reach PyPI quickly can name a mirror instead of routing pip through a proxy:
+#     --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+# The Terminal's own wheel install below is hash-locked and runs isolated, so it does not read this; an offline build
+# passes --wheelhouse to tools/packaging/package_terminal.py instead.
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r terminal/requirements.txt -r terminal/requirements-build.txt
 # ggml comes from the vendored engine/third_party/strata-ggml; strata-vision is Strata's own reader (terminal/tools/vision/own): nothing is downloaded
 RUN set -e; \
     real=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}; \
@@ -164,6 +170,10 @@ RUN set -e; \
 ENV STRATA_COMPONENTS_DIR=/opt/strata/components STRATA_INSTALL_DIR=/data/install XDG_STATE_HOME=/data/state \
     XDG_CONFIG_HOME=/data/config HOME=/data/home PORT=8080 LANG=C.UTF-8 PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1 STRATA_IN_DOCKER=1 \
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+# Some platforms layer their own shell setup on top of an image and write to ~/.bashrc while building, before any volume
+# is mounted, with this HOME.  The folders have to exist in the image or that build fails and the container never starts.
+# They are placeholders: at runtime /data is a volume and entrypoint.sh creates them again.
+RUN mkdir -p /data/home /data/state /data/config /data/install
 VOLUME ["/data"]
 EXPOSE 8080
 LABEL org.opencontainers.image.title="Strata" com.strata.flavor="cuda" com.strata.build="from-source" org.opencontainers.image.version="${STRATA_VERSION}"

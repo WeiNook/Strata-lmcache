@@ -30,9 +30,10 @@ case "$*" in
   *"--list-presets --output json"*) if [ -n "${STUB_PRESET:-}" ]; then echo '{"presets": [{"name": "docker"}]}'; fi; exit 0 ;;
   *"--list-presets"*) if [ -n "${STUB_PRESET:-}" ]; then echo "docker   iq3_xxs   32K   fit to card   ${STUB_TUNED:-not tuned}"; fi; exit 0 ;;
   *"launch --status"*) echo '{"running": [{"name": "docker", "state": "ready"}]}'; exit 0 ;;
-  *"--show-key"*) echo "KEY-FROM-PRESET-0123456789"; exit 0 ;;
+  # a real `--show-key` reads the key the launch just wrote into its preset: echo that one back
+  *"--show-key"*) if [ -s "${STUB_KEY:-}" ]; then cat "$STUB_KEY"; echo; else echo "KEY-FROM-PRESET-0123456789"; fi; exit 0 ;;
   *"launch --stop"*) echo "stopped" >> "$STUB_LOG"; exit 0 ;;
-  *"launch --no-tui"*) echo "key-env=${STRATA_LAUNCH_KEY:-}" >> "$STUB_LOG"; [ -n "${STUB_FAIL:-}" ] && exit 6; exit 0 ;;
+  *"launch --no-tui"*) echo "key-env=${STRATA_LAUNCH_KEY:-}" >> "$STUB_LOG"; [ -n "${STRATA_LAUNCH_KEY:-}" ] && printf '%s' "$STRATA_LAUNCH_KEY" > "${STUB_KEY:-/dev/null}"; [ -n "${STUB_FAIL:-}" ] && exit 6; exit 0 ;;
 esac
 exit 0
 """
@@ -55,8 +56,11 @@ class Entrypoint(unittest.TestCase):
         self.script.write_text(text, encoding="utf-8")
 
     def env(self, **extra):
-        env = {k: v for k, v in os.environ.items() if k not in ("MODEL", "API_KEY", "CONTEXT", "VISION", "TUNE", "PORT", "GPU", "GPUS", "LOOP", "FAMILY")}
-        env.update(STUB_LOG=str(self.log), STRATA_CPUINFO=str(self.tmp / "cpuinfo"), **extra)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MODEL", "API_KEY", "API_KEY_FILE", "STRATA_KEY_FILE", "CONTEXT", "VISION", "TUNE",
+                            "PORT", "GPU", "GPUS", "LOOP", "FAMILY")}
+        env.update(STUB_LOG=str(self.log), STUB_KEY=str(self.tmp / "key.stub"),
+                   STRATA_CPUINFO=str(self.tmp / "cpuinfo"), **extra)
         (self.tmp / "cpuinfo").write_text("flags : fpu avx2 sse4_2\n")
         return env
 
@@ -70,6 +74,14 @@ class Entrypoint(unittest.TestCase):
                 return self.log.read_text()
             time.sleep(0.1)
         self.fail(f"{text!r} not seen in {self.log.read_text() if self.log.exists() else '(no log)'}")
+
+    def wait_for_file(self, path: Path, timeout: float = 10.0) -> None:
+        end = time.time() + timeout
+        while time.time() < end:
+            if path.exists() and path.stat().st_size > 0:
+                return
+            time.sleep(0.1)
+        self.fail(f"{path} was never written")
 
     def stop(self, p: subprocess.Popen) -> tuple[int, str, str]:
         p.send_signal(signal.SIGTERM)
@@ -340,6 +352,65 @@ class Entrypoint(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("launch --plan --model q2_0", self.log.read_text())
         self.assertNotIn("--no-tui", self.log.read_text())
+
+    # ---- one key for every container sharing /data ----
+    def volume_key(self, text: str = "sk-shared-across-instances\n") -> Path:
+        state = self.tmp / "data" / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        path = state / "api-key"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_first_start_publishes_the_generated_key_to_the_volume(self):
+        """A volume with no key gets one, written privately by `--show-key`."""
+        key_file = self.tmp / "data" / "state" / "api-key"
+        p = self.start()
+        self.wait_for("--show-key")
+        self.wait_for_file(key_file)
+        self.assertEqual(key_file.read_text(encoding="utf-8").strip(), "KEY-FROM-PRESET-0123456789")
+        self.assertEqual(key_file.stat().st_mode & 0o077, 0)
+        self.stop(p)
+
+    def test_existing_volume_key_is_reused_and_the_file_is_left_alone(self):
+        """A restart (or another instance) reuses the key, and an unchanged key is never rewritten."""
+        key_file = self.volume_key()
+        before = (key_file.stat().st_ino, key_file.stat().st_mtime_ns)
+        p = self.start(PRESET="docker")
+        log = self.wait_for("--show-key")
+        self.assertIn("--api-key-env STRATA_LAUNCH_KEY", self.launch_line(log))
+        self.assertIn("key-env=sk-shared-across-instances", log)
+        code, out, err = self.stop(p)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Reusing the API key already in", out)
+        self.assertEqual(key_file.read_text(encoding="utf-8"), "sk-shared-across-instances\n")
+        self.assertEqual((key_file.stat().st_ino, key_file.stat().st_mtime_ns), before)
+
+    def test_explicit_api_key_wins_over_the_volume_key(self):
+        """-e API_KEY=... is the way to choose one key for every instance yourself."""
+        key_file = self.volume_key("sk-from-volume\n")
+        p = self.start(API_KEY="sk-chosen-explicitly-1234")
+        log = self.wait_for("--show-key")
+        self.assertIn("key-env=sk-chosen-explicitly-1234", log)
+        end = time.time() + 10
+        while time.time() < end and key_file.read_text(encoding="utf-8").strip() != "sk-chosen-explicitly-1234":
+            time.sleep(0.1)
+        self.assertEqual(key_file.read_text(encoding="utf-8").strip(), "sk-chosen-explicitly-1234")
+        self.stop(p)
+
+    def test_a_second_instance_with_another_preset_shares_the_key(self):
+        """Two containers, two PRESETs, one /data: the second one does not rotate the key."""
+        key_file = self.volume_key("sk-one-key\n")
+        p = self.start(PRESET="docker")
+        self.wait_for("--show-key")
+        self.stop(p)
+        self.log.unlink()
+        p = self.start(PRESET="office", PORT="8081")
+        log = self.wait_for("--show-key")
+        self.assertIn("key-env=sk-one-key", log)
+        self.assertIn("--save-preset office", self.launch_line(log))
+        code, out, err = self.stop(p)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(key_file.read_text(encoding="utf-8"), "sk-one-key\n")
 
 
 if __name__ == "__main__":

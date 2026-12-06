@@ -24,6 +24,8 @@
 #   PORT          port inside the container (default 8080)
 #   API_KEY / API_KEY_FILE   the key clients must send. The server listens on every address inside the container, and Strata does
 #                 not serve beyond loopback without a key, so one is always on: yours, or one made on the first start and kept in /data.
+#                 Without either, a key already in /data/state/api-key is reused, so a restart and other containers sharing
+#                 /data keep the same key. STRATA_KEY_FILE moves that file (default /data/state/api-key).
 #   PRESET        preset name in /data (default "docker"). Settings above are saved into it; with no settings given a saved preset is reused.
 #   STRATA_SET    advanced engine settings, space separated KEY=VALUE (like `strata launch --set`)
 set -u
@@ -45,6 +47,8 @@ python_usable() {
 PYBIN="$APP/terminal/python/bin/python3"
 python_usable "$PYBIN" || PYBIN=$(command -v python3 || echo python3)
 STATE_DIR="${XDG_STATE_HOME:-/data/state}/strata"
+# One key for every container sharing this /data volume. The `strata` wrapper and the health check read the
+# same file; STRATA_KEY_FILE can move it (a per-instance path, or a read-only secret you own and never rewrite).
 KEY_FILE="${STRATA_KEY_FILE:-/data/state/api-key}"
 PHASE_FILE=/run/strata-phase
 PRESET="${PRESET:-docker}"
@@ -175,11 +179,19 @@ case "$backend" in
   sycl) ls "$dev"/dri/renderD* >/dev/null 2>&1 || { echo "[X] This is an Intel card, but /dev/dri is not in the container. Add: --device /dev/dri --group-add <render group number> (docs/DOCKER.md)" >&2; exit 3; } ;;
 esac
 
-# ---- the API key
+# ---- the API key: one key for every container that shares this /data volume.
+# An explicit API_KEY (or API_KEY_FILE) always wins. Without one, reuse the key the volume
+# already has: a restart, a second instance with its own PRESET, or a container made from a
+# newer image then all keep the same key, and apps set up with it keep working. Only a volume
+# with no key yet gets one made by `strata launch` (and warned about below).
 key="${API_KEY:-}"
 if [ -z "$key" ] && [ -n "${API_KEY_FILE:-}" ]; then
   [ -r "$API_KEY_FILE" ] || die "API_KEY_FILE=$API_KEY_FILE cannot be read."
   key=$(tr -d '\r\n' < "$API_KEY_FILE")
+fi
+if [ -z "$key" ] && [ -r "$KEY_FILE" ]; then
+  key=$(tr -d '\r\n' < "$KEY_FILE")      # written by an earlier start, or by another instance
+  [ -n "$key" ] && say "Reusing the API key already in $KEY_FILE, shared by every container using this /data volume."
 fi
 
 # ---- settings -> `strata launch` flags
@@ -329,12 +341,36 @@ if [ "$rc" -ne 0 ]; then
   die "strata launch stopped with code $rc (the lines above say why). The container ends. Fix that and start it again: finished steps are not repeated, and an interrupted download continues where it stopped." "$rc"
 fi
 
-# keep the key where `docker exec ... strata monitor` and the health check can read it (private file on the volume)
-( umask 077; "$STRATA" launch --show-key --preset "$PRESET" > "$KEY_FILE" 2>/dev/null ) || true
-[ -s "$KEY_FILE" ] || rm -f "$KEY_FILE"
+# Keep the key where `docker exec ... strata monitor` and the health check can read it. Several
+# containers share /data, so write to a temporary file in the same directory (same filesystem:
+# mv is atomic, no reader ever sees a half-written key) and replace the old file only when the
+# bytes differ. A restart with the same key then leaves the file -- and its timestamp -- alone.
+# `--show-key` prints one line; normalising to "key + newline" makes the comparison stable even
+# when the file was made by hand without a trailing newline.
+# A read-only STRATA_KEY_FILE (a Docker secret you own) is never written: it is already the key.
+case "$KEY_FILE" in */*) key_dir=${KEY_FILE%/*} ;; *) key_dir=. ;; esac
+mkdir -p "$key_dir" 2>/dev/null || true
+key_shown=$("$STRATA" launch --show-key --preset "$PRESET" 2>/dev/null) || key_shown=""
+if [ -z "$key_shown" ]; then
+  warn "Could not read the API key of preset '$PRESET'; $KEY_FILE is left as it is."
+else
+  key_tmp=$(mktemp "$key_dir/.api-key.XXXXXX" 2>/dev/null) || key_tmp=""
+  if [ -n "$key_tmp" ]; then
+    ( umask 077; printf '%s\n' "$key_shown" > "$key_tmp" ) 2>/dev/null || true
+    if [ -s "$key_tmp" ] && { [ ! -r "$KEY_FILE" ] || ! cmp -s "$key_tmp" "$KEY_FILE"; }; then
+      chmod 600 "$key_tmp" 2>/dev/null || true
+      mv -f "$key_tmp" "$KEY_FILE" 2>/dev/null || true
+    fi
+    [ -e "$key_tmp" ] && rm -f "$key_tmp"
+  else
+    ( umask 077; printf '%s\n' "$key_shown" > "$KEY_FILE" ) 2>/dev/null || true
+  fi
+fi
+[ -s "$KEY_FILE" ] || rm -f "$KEY_FILE" 2>/dev/null || true
 if [ -z "$key" ]; then
-  warn "No API_KEY was set, so Strata made one (the server listens on all addresses in the container and will not run without a key)."
-  warn "Show it with: docker exec <container> strata launch --show-key --preset $PRESET   Set your own with -e API_KEY=..."
+  warn "No API_KEY was set, so Strata made one and saved it in $KEY_FILE (the server listens on all addresses in the container and will not run without a key)."
+  warn "Every container sharing this /data volume reuses it from now on. Show it with: docker exec <container> strata launch --show-key --preset $PRESET"
+  warn "To choose one key everywhere yourself: -e API_KEY=... (or API_KEY_FILE / a read-only STRATA_KEY_FILE)."
 fi
 phase serving
 say "Serving on port $PORT. Watch it: docker exec -it <container> strata monitor    Stop: docker stop <container>"

@@ -239,6 +239,22 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
     target_link_libraries(loop_adapter_test PRIVATE Threads::Threads)
     add_test(NAME loop_adapter_test COMMAND loop_adapter_test)
   endif()
+  # the LMCache wire code (docs/LMCACHE.md): every encoding against the bytes lmcache itself produces, offline
+  add_executable(lmcache_wire_test src/core/lmcache_wire_test.cpp src/core/lmcache_wire.cpp)
+  target_include_directories(lmcache_wire_test PRIVATE include)
+  add_test(NAME lmcache_wire_test COMMAND lmcache_wire_test)
+  # the shared cache tier's settings and INFO line: the STRATA_LMCACHE* contract, including what is ignored
+  add_executable(lmcache_tier_test src/core/lmcache_tier_test.cpp src/core/lmcache_tier.cpp
+                 src/core/lmcache_chunk.cpp src/core/lmcache_store.cpp src/core/lmcache_wire.cpp
+                 src/core/conversation_file.cpp)
+  target_include_directories(lmcache_tier_test PRIVATE include)
+  add_test(NAME lmcache_tier_test COMMAND lmcache_tier_test)
+
+  # a parked conversation cut into token windows and put back together: the bytes of token t at the offset they came
+  # from, which is what makes publishing only the new windows possible
+  add_executable(lmcache_chunk_test src/core/lmcache_chunk_test.cpp src/core/lmcache_chunk.cpp)
+  target_include_directories(lmcache_chunk_test PRIVATE include)
+  add_test(NAME lmcache_chunk_test COMMAND lmcache_chunk_test)
 endif()
 
 if(STRATA_HIP_GFX906)

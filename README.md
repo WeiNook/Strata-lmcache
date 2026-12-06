@@ -25,6 +25,93 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+> **This repository is the LMCache fork of [Niko1221/Strata](https://github.com/Niko1221/Strata).** The engine, the
+> app and the docs are upstream; this fork adds a **shared conversation cache** on
+> [LMCache](docs/LMCACHE.md), so several instances (or a restarted one) reuse each other's prefill instead of
+> recomputing a long prompt. [What is different](#lmcache-this-fork) · [Docker commands](#docker-with-lmcache).
+
+## LMCache (this fork)
+
+Everything upstream is unchanged. This fork adds one optional tier above the in-process conversation cache: a
+**shared store** (LMCache) that several Strata instances - or one after a restart - read each other's prefill from.
+The design, the log lines and the troubleshooting are in [docs/LMCACHE.md](docs/LMCACHE.md).
+
+**What is different from upstream**
+
+| | upstream | this fork |
+|---|---|---|
+| Conversation cache | per process (RAM), lost on restart | optional shared store, survives restarts and is shared across instances |
+| Cross-instance reuse | none | an instance resumes another's prefix (a head + its windows); see `docs/LMCACHE.md` |
+| Head writes | - | one head per `STRATA_LMCACHE_HEAD_EVERY` tokens (16 K by default), so a 100 K conversation keeps ~6 heads instead of one per turn |
+| Diagnostics | - | `shared cache: head end=... key=...`, `head found at ...`, `no hit ... (why)`, `published ... id=<model>/<config>` |
+| Container API key | made per container when unset | one key per `/data` volume, reused by every container, written only when it changes |
+
+<a id="docker-with-lmcache"></a>
+
+**Docker with LMCache**
+
+Two instances on one host, one store. The engine image is built from `tools/docker/Dockerfile.src` (or the
+`Docker image (from source)` workflow); the store image from `tools/lmcache/store.Dockerfile`.
+
+```sh
+# 1. the store (CPU only; --network host keeps its ports off the container bridge)
+docker build -f tools/lmcache/store.Dockerfile -t lmcache-cpu:0.5.7-df tools/lmcache
+docker run -d --name lmcache --restart unless-stopped --network host --shm-size=8g \
+  -e LMCACHE_DISABLE_BANNER=1 -e LMCACHE_HTTP_PORT=8086 \
+  -v /srv/strata-l2:/l2 \
+  lmcache-cpu:0.5.7-df --port 8085 --http-port 8086 --http-host 0.0.0.0 \
+  --l1-size-gb 16 --eviction-policy LRU \
+  --l2-adapter '{"type":"fs","base_path":"/l2"}'
+
+# 2. two engines: same /data and store; different PRESET / PORT / -p / --gpus
+for i in 7 8; do
+  docker run -d --name "strata$i" --gpus "device=$((i - 5))" \
+    --ulimit memlock=-1:-1 --shm-size 2g --stop-timeout 150 \
+    -v /srv/strata:/data -v /srv/models/IQ3_S:/models:ro \
+    -p "808$i:808$i" -e "PORT=808$i" -e "PRESET=strata$i" \
+    -e FAMILY=qwen -e MODEL=IQ3_S -e CONTEXT=262144 -e VISION=gpu -e MODEL_PATH=/models \
+    -e STRATA_ROUTE_TAIL_SKIP=7 \
+    -e STRATA_LMCACHE=tcp://192.168.1.10:8085 \
+    -e STRATA_LMCACHE_HTTP=http://192.168.1.10:8086 \
+    -e STRATA_LMCACHE_NAMESPACE=qwen3.8-flash-next \
+    -e STRATA_LMCACHE_HEAD_CHECKPOINTS=0 \
+    -e STRATA_LMCACHE_HEAD_EVERY=16384 \
+    -e STRATA_LMCACHE_REPLACE_RAM=1 \
+    ghcr.io/weinook/strata-lmcache:0.2.18-lmcache-released
+done
+```
+
+`PRESET`, `PORT`, `-p` and the cards must differ per container; `STRATA_LMCACHE_NAMESPACE`,
+`STRATA_LMCACHE_BYTES_PER_TOKEN` and the image tag must be the same. A bridge container must reach the store by the
+host's address, not `127.0.0.1`.
+
+<a id="running-the-lmcache-store"></a>
+
+**Running the store**
+
+LMCache 0.5.7 (CPU) with the two flags the engine's data plane needs. It reports `/status` on the HTTP port (the
+Monitor reads it) and speaks ZMQ on the data port. The L1 pool takes `--l1-size-gb` of RAM: by default it is committed
+in full at startup; with `--shm-name lmcache-l1` it is a sparse `/dev/shm` file that grows as objects arrive, and then
+`--shm-size` must be at least `--l1-size-gb`.
+
+The `--l2-adapter` line keeps the cache on disk (`/srv/strata-l2`), so a restarted store - or the next morning - still
+answers for what it wrote before; without it the pool lives only as long as the container. The filesystem adapter has no
+capacity of its own, so size that volume for the conversations you want to keep, and prune it only while the store is
+stopped (see `docs/LMCACHE.md`).
+
+**Shared-cache settings**
+
+| setting | meaning | default |
+|---|---|---|
+| `STRATA_LMCACHE` | `tcp://host:5555`, the data plane. Empty = the tier is off | empty |
+| `STRATA_LMCACHE_HTTP` | the report plane the Monitor reads | derived, port 8080 |
+| `STRATA_LMCACHE_NAMESPACE` | the name the store groups under; the same on every instance | the model's name |
+| `STRATA_LMCACHE_BYTES_PER_TOKEN` | the state's bytes per token (the object shape); the same everywhere | 19531 |
+| `STRATA_LMCACHE_MIN_TOKENS` | prefixes shorter than this are not published | 8192 |
+| `STRATA_LMCACHE_REPLACE_RAM` | `1`: publish every finished conversation (a copy stays in RAM while the tier is on) | 0 |
+| `STRATA_LMCACHE_HEAD_CHECKPOINTS` | extra branch points in the head (each ~118 MB); `0` = only the state at its end | 1 |
+| `STRATA_LMCACHE_HEAD_EVERY` | one head per this many tokens; `0` = a head every turn | 16384 |
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
