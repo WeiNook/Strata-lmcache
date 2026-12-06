@@ -588,7 +588,14 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
             if (best == nullptr || pos > int64_t(best->ids.size())) best = &c;
         }
         if (best != nullptr) newest_cp = (int64_t(best->ids.size()) / chunk) * chunk;
-        if (turn_end < settings_.head_every) {
+        if (best == nullptr) {
+            // Nothing to place the head on: the parked conversation carries no checkpoints (the request itself used
+            // several, so they were dropped on the way here).  Without this branch the store gets windows and no head,
+            // and a reader has nothing to resume from - every other engine reports "no session for this prefix" while
+            // the windows sit right there.  Fall back to the turn's end, exactly what the short-turn branch does.
+            chosen = &image.live;
+            head_end = turn_end;
+        } else if (turn_end < settings_.head_every) {
             // Shorter than one span: the turn's own end is the only head there is, and the old behaviour.  A short
             // conversation has few turns (it crosses the span in tens of them), so the writes it costs are bounded;
             // the span rule is what keeps a 100 K conversation from writing 118 MB every turn.
