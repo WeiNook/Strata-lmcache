@@ -136,6 +136,36 @@ std::vector<int32_t> head_key_tokens(const std::vector<int32_t>& tokens, int64_t
     return key;
 }
 
+// STRATA_LMCACHE_TRACE: where this prompt stops matching what the store was given.  The writer stored a window at
+// every chunk boundary, and a window's key is the hash of the prefix up to its end, so a hit at 256, 512, ... proves
+// those tokens are identical to the writer's.  The first miss names the span that differs, which is what a "the other
+// instance did not reuse it" report needs: the client's preamble changed there, and no cache can help past it.
+void trace_prefix_match(LmcacheStore& store, const std::vector<int32_t>& tokens, int64_t want, int64_t chunk) {
+    int64_t last_hit = 0;
+    for (int64_t end = chunk; end <= std::min<int64_t>(want, 8192); end += chunk) {
+        std::string blob, why;
+        bool present = false;
+        if (!store.get_object(tokens, end - chunk, end, blob, present, why)) {
+            std::fprintf(stderr, "strata serve: shared cache: window probe end=%lld failed (%s)\n", (long long) end,
+                         why.c_str());
+            return;
+        }
+        if (!present) {
+            std::fprintf(stderr,
+                         "strata serve: shared cache: window probe end=%lld miss: this prompt and the store's agree up "
+                         "to %lld tokens and differ in the %lld that follow\n",
+                         (long long) end, (long long) last_hit, (long long) (end - last_hit));
+            return;
+        }
+        last_hit = end;
+    }
+    if (last_hit > 0)
+        std::fprintf(stderr,
+                     "strata serve: shared cache: window probe: the first %lld tokens are identical (the divergence is "
+                     "past them, or the store lost the objects)\n",
+                     (long long) last_hit);
+}
+
 // The key stream of part `part` of a record.  `kind` is 0 for a K/V window and 1 for the head: both are told apart from
 // a real prompt's stream (the opening tokens become a digest) and from each other, and no prompt can produce either.
 std::vector<int32_t> part_key_tokens(const std::vector<int32_t>& tokens, int64_t start, int64_t end, int64_t chunk,
@@ -822,6 +852,7 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
                      (unsigned) (first_key.size() > 1 ? first_key[1] : 0),
                      (unsigned) (last_key.size() > 1 ? last_key[0] : 0),
                      (unsigned) (last_key.size() > 1 ? last_key[1] : 0));
+        if (trace_keys_) trace_prefix_match(*store_, tokens, want, chunk);
         return false;
     }
     std::fprintf(stderr, "strata serve: shared cache: head found at %lld for %lld tokens (key=%08x/%08x, probes=%lld)\n",
