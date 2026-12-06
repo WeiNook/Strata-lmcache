@@ -66,3 +66,38 @@ b: lmcache_state connected=1 published=0 restored=1 restored_mib=476 hit=1 miss=
 The request that took 15.2 s cold (engine `a`) took 6.4 s on engine `b`, with 26880 of 26945 tokens read from the
 store instead of recomputed.  That is the first run in this exercise where one engine reused another's work, and it
 confirms the diagnosis: the missing piece was the head, never the prefix.
+
+## The fix, compiled in the box, with the default `HEAD_EVERY=16384`
+
+The toolkit (CUDA 13 + ninja) was installed inside the running container, the engine rebuilt from `main`
+(`86-real` only, 137 targets, ~3 minutes on 48 cores) and the component swapped in - no new image, no second model
+download.  Same test, a fresh prompt:
+
+```
+a: shared cache: head end=26880 key=ff73fd54/a97e6e96 (turn=26880 every=16384 parts=24)
+b: shared cache: head found at 26880 for 26945 tokens (key=ff73fd54/a97e6e96, probes=1)
+b: shared cache: read 26880 tokens back in 5315.7 ms
+b: conversation cache: restored 26880 tokens (live) in 130.7 ms
+a: 15.1 s   b: 6.8 s
+```
+
+So the default span now produces a head on a single-turn conversation, and another engine resumes from it.
+
+(One packaging detail for anyone doing this: the component validates `engine-component.json`, so a freshly built binary
+has to be written back into that manifest's `strata` entry - size and sha256 - or `strata launch` refuses it.)
+
+## Memory: 36 requests over 12 sessions, no growth
+
+Six "users", two sessions each, three turns per session, 10.7 K to 15.2 K tokens per request, LMCache on:
+
+```
+start 17:34:39  engine a 43 GiB  engine b 46 GiB   cgroup 127 GiB
+#36   17:38:33  engine a 44 GiB  engine b 43 GiB   cgroup 126 GiB
+store: 1109-1365 objects, 5.3-6.5 GiB (L1 cap 8 GiB, evicting)
+```
+
+Engine RSS moves by a couple of GiB and comes back down; the store sits against its cap and evicts.  No leak here.
+
+What *is* tight: the container's cgroup limit is 128 GiB and two engines of this model already hold 87-89 GiB, with the
+68 GB of model files behind them as page cache.  That is the "server ran out of memory" shape - a budget problem, not
+a leak: 2 x IQ2_XS does not fit comfortably in 96-128 GiB.
