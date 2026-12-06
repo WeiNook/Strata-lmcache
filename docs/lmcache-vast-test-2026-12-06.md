@@ -101,3 +101,18 @@ Engine RSS moves by a couple of GiB and comes back down; the store sits against 
 What *is* tight: the container's cgroup limit is 128 GiB and two engines of this model already hold 87-89 GiB, with the
 68 GB of model files behind them as page cache.  That is the "server ran out of memory" shape - a budget problem, not
 a leak: 2 x IQ2_XS does not fit comfortably in 96-128 GiB.
+
+## Where the model should live
+
+`/data` on this host is a loop image (xfs on a file), the container's own disk is the NVMe:
+
+```
+dd if=<gguf> of=/dev/null bs=1M iflag=direct      /data  556 MB/s
+dd if=/dev/zero of=/bench.bin bs=1M oflag=direct  /     824 MB/s (write)
+dd if=/bench.bin of=/dev/null bs=1M iflag=direct  /     3.1 GB/s (read)
+```
+
+With `/data/Strata-data` symlinked to `/models/Strata-data` on the container disk, a cold read of the 67 GB of model
+files drops from ~2 minutes to ~22 seconds.  Warm restarts still take ~120 s per engine (down from ~150 s): the rest is
+CUDA context, expert cache and the HTTP server, not the disk.  `tools/lmcache/vast-onstart.sh` now creates that link
+*before* the first download, so nothing is ever copied twice.
