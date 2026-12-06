@@ -77,7 +77,7 @@ for i in 7 8; do
     -e STRATA_LMCACHE_HEAD_CHECKPOINTS=0 \
     -e STRATA_LMCACHE_HEAD_EVERY=16384 \
     -e STRATA_LMCACHE_REPLACE_RAM=1 \
-    ghcr.io/weinook/strata-lmcache:0.2.18-lmcache.6
+    ghcr.io/weinook/strata-lmcache:0.2.18-lmcache-released
 done
 ```
 
