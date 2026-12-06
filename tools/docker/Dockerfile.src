@@ -110,6 +110,11 @@ RUN chmod 0755 /opt/strata/entrypoint.sh /opt/strata/healthcheck.sh /usr/local/b
 ENV STRATA_COMPONENTS_DIR=/opt/strata/components STRATA_INSTALL_DIR=/data/install XDG_STATE_HOME=/data/state \
     XDG_CONFIG_HOME=/data/config HOME=/data/home PORT=8080 LANG=C.UTF-8 PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1 STRATA_IN_DOCKER=1 \
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+# A platform that layers its own shell setup on this image writes to ~/.bashrc while building, with this HOME and before
+# any volume is mounted; the folders have to exist in the image or that build fails and the container never starts
+# (vast.ai does exactly this: `echo 'PS1=...' >> ~/.bashrc`, exit code 2). They are placeholders - at runtime /data is a
+# volume and entrypoint.sh creates them again.
+RUN mkdir -p /data/home /data/state /data/config /data/install
 VOLUME ["/data"]
 EXPOSE 8080
 LABEL org.opencontainers.image.title="Strata" com.strata.flavor="cuda" com.strata.build="from-source" org.opencontainers.image.version="${STRATA_VERSION}"
