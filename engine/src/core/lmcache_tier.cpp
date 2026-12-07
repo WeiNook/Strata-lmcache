@@ -527,6 +527,16 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
     const size_t object = store_->object_bytes();
     const int64_t already = published_windows(tokens, chunk);
     const auto t0 = std::chrono::steady_clock::now();
+    // Where a publish spends its time, for STRATA_LMCACHE_TRACE: the shape pass extracts and serialises every window
+    // once just to learn its size, and the send pass does both again - that is the first thing to measure before
+    // anyone tunes a transfer that may not be the cost at all.
+    auto phase_t = t0;
+    int64_t shape_ms = 0, head_ms = 0, send_ms = 0;
+    auto mark = [&phase_t](int64_t& into) {
+        const auto now = std::chrono::steady_clock::now();
+        into = std::chrono::duration_cast<std::chrono::milliseconds>(now - phase_t).count();
+        phase_t = now;
+    };
     // 1. what each window looks like: 0 = one plain object under its own key (the store's dedup then shares it with any
     //    other conversation holding the same prefix), n = n objects.  A window only needs parts when
     //    STRATA_LMCACHE_BYTES_PER_TOKEN is set below the model's real K/V size, but the head always does (it carries
@@ -566,6 +576,7 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
                      "is written in parts; STRATA_LMCACHE_BYTES_PER_TOKEN=%lld, and %lld would make it one object\n",
                      (long long) chunk, widest, object, (long long) settings_.bytes_per_token, (long long) need);
     }
+    mark(shape_ms);
     // 2. the head: the running state at a checkpoint-aligned length.  A head is ~118 MB and a conversation grows a few
     //    hundred tokens a turn, so a head every turn fills the store within a long conversation's turns.  With
     //    STRATA_LMCACHE_HEAD_EVERY (default 16 K) a head is written when the conversation crosses a multiple of that,
@@ -662,6 +673,7 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
                      (long long) settings_.head_every, (long long) parts);
         head_written = head_end;
     }
+    mark(head_ms);
     // 3. the windows the store does not hold yet.  Since a conversation only grows, the ones written by an earlier
     //    publish are still there: writing them again would send the whole state on every turn.
     int64_t written = 0;
@@ -684,6 +696,13 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
         }
         ++written;
     }
+    mark(send_ms);
+    if (trace_keys_)
+        std::fprintf(stderr,
+                     "strata serve: shared cache: publish timing: shape=%lld ms head=%lld ms send=%lld ms "
+                     "windows=%lld of %lld (%.1f ms/window)\n",
+                     (long long) shape_ms, (long long) head_ms, (long long) send_ms, (long long) written,
+                     (long long) total, written > 0 ? double(send_ms) / double(written) : 0.0);
     remember_published(tokens, total, chunk, layout, head_written);
     if (written > 0) {
         ++stats_.published;
