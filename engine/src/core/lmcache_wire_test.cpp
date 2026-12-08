@@ -170,9 +170,8 @@ int live(const std::string& endpoint) {
 // The whole data path from C++: register an opaque context, store a blob as N chunks, look it up, fetch it back.
 // `chunks` chunks of 256 tokens x `hidden` bytes = an opaque blob of that many bytes, the shape P0 established.
 int live_roundtrip(const std::string& endpoint, int chunks) {
-    const int64_t kChunk = 256;         // the server's chunk size (get_chunk_size)
+    int64_t kChunk = 256;               // the server's chunk size, asked for below (--chunk-size on the server)
     const int64_t kHidden = 19531;      // bytes per token: ~19 KB/token is what this model's state costs
-    const size_t per_chunk = size_t(kChunk) * size_t(kHidden);
 
     Dealer d;
     std::string why;
@@ -182,6 +181,14 @@ int live_roundtrip(const std::string& endpoint, int chunks) {
     }
     Rpc rpc(d);
     rpc.set_timeout(120000);
+    {
+        msgpack::Value reply;
+        int64_t c = 0;
+        if (rpc.call(Op::get_chunk_size, {}, reply, why, 1500) && reply.as_int(c) && c > 0) kChunk = c;
+        why.clear();
+    }
+    const size_t per_chunk = size_t(kChunk) * size_t(kHidden);
+    std::printf("using chunk size: %lld (%zu bytes per chunk)\n", (long long) kChunk, per_chunk);
 
     // 1. register the context: one layer, uint8, one physical slot per token in a chunk
     ContextSpec spec;
