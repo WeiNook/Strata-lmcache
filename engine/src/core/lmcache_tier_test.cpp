@@ -634,12 +634,16 @@ void another_identity_is_refused() {
 // behaves exactly as before this feature.
 void disabled_tier_does_nothing() {
     LmcacheSettings off;   // enabled = false
-    LmcacheTier tier(off, std::make_unique<FakeStore>(per_token() + 64));
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
+    FakeStore* raw = store.get();
+    LmcacheTier tier(off, std::move(store));
     Session s = make_session(4096);
     const SessionFileIdentity id{11, 12};
     std::string why;
     check(!tier.enabled(), "no settings, no tier");
     check(!tier.publish(s.image, s.kv, s.tokens, id, why), "publish is a no-op");
+    check(!tier.publish_windows(s.image, s.kv, s.tokens, 0, 512, id, why), "a window publish is a no-op too");
+    check(raw->puts == 0, "a tier that is off never opens the store, let alone writes to it");
     SavedConversation out;
     check(!tier.restore(s.tokens, id, out, {}, why), "restore is a no-op");
     same(lmcache_info_line(off, tier.stats()), "lmcache=off\n", "and INFO says so");
