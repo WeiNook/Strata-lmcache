@@ -841,6 +841,12 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
         // without paying for the store's state.  That is the difference between "RAM first" in name and in practice.
         if (probe.tokens > 0 && probe.tokens <= floor_tokens) {
             stats_.connected = true;
+            // The store answered, and its envelope says how much of this prefix it holds.  The RAM tier is longer, so
+            // the state is not needed - but those windows are in the store, and the publish at the end of this turn
+            // must not send them again.  Recording it here is what makes the publish after a refused restore
+            // incremental instead of the whole conversation.
+            if (probe.tokens >= chunk)
+                remember_published(tokens, probe.tokens / chunk, chunk, probe.layout, (probe.tokens / chunk) * chunk);
             why = "the store's state is not longer than the RAM tier's (" + std::to_string(probe.tokens) + " <= " +
                   std::to_string(floor_tokens) + " tokens; one object read)";
             return false;
@@ -908,6 +914,9 @@ bool LmcacheTier::restore_impl(const std::vector<int32_t>& tokens, const Session
     // RAM tier wins must not pay for the store's whole state.  The head alone was enough to know.
     if (total * chunk <= floor_tokens) {
         stats_.connected = true;
+        // Same as above, on the path that loaded the head first: what it covers is in the store, even though this
+        // request is served from the RAM tier.
+        remember_published(tokens, total, chunk, head_layout, total * chunk);
         why = "the store's state is not longer than the RAM tier's (" + std::to_string(total * chunk) + " <= " +
               std::to_string(floor_tokens) + " tokens)";
         return false;
