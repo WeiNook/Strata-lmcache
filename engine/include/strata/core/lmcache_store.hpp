@@ -50,14 +50,4 @@ public:
 std::unique_ptr<LmcacheStore> lmcache_zmq_store(std::string endpoint, std::string model_name, int64_t bytes_per_token,
                                                int64_t instance_id);
 
-// The same interface over a directory on a shared memory filesystem, for engines on one host: an object is one file,
-// written with a rename, read straight out of tmpfs.  No index and no eviction - the filesystem is the store.  The
-// chunk is `STRATA_LMCACHE_SHM_CHUNK` tokens (default 1024), since nothing there charges per round trip.
-std::unique_ptr<LmcacheStore> lmcache_shm_store(std::string dir, std::string model_name, int64_t bytes_per_token,
-                                               int64_t chunk_tokens);
-
-// `shm:///dev/shm/strata-kv` picks the shared memory store, anything else is the ZMQ client (docs/LMCACHE.md).
-std::unique_ptr<LmcacheStore> lmcache_store_from_url(const std::string& url, const std::string& model_name,
-                                                    int64_t bytes_per_token, int64_t instance_id);
-
 }  // namespace strata::core

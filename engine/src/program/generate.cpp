@@ -14691,9 +14691,9 @@ int main(int argc, char** argv) {
             const std::string name = lc.model.empty() ? std::string("strata") : lc.model;
             const int64_t instance = (int64_t) (std::chrono::steady_clock::now().time_since_epoch().count() & 0x7fffffff);
             lmcache_tier = std::make_unique<strata::core::LmcacheTier>(
-                lc, strata::core::lmcache_store_from_url(lc.rpc, name, lc.bytes_per_token, instance));
+                lc, strata::core::lmcache_zmq_store(lc.rpc, name, lc.bytes_per_token, instance));
             lmcache_pub = std::make_unique<strata::core::LmcacheTier>(
-                lc, strata::core::lmcache_store_from_url(lc.rpc, name, lc.bytes_per_token, instance ^ 0x5bd1e995));
+                lc, strata::core::lmcache_zmq_store(lc.rpc, name, lc.bytes_per_token, instance ^ 0x5bd1e995));
             std::fprintf(stderr, "strata serve: shared cache: %s",
                          strata::core::lmcache_info_line(lc, lmcache_tier->stats()).c_str());
         }
