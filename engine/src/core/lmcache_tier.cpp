@@ -440,18 +440,18 @@ bool put_record(LmcacheStore& store, const SavedConversation& image, const std::
     return put_body(store, sink.bytes(), tokens, start, end, chunk, kind, tokens_total, layout, salt, why, parts);
 }
 
-// How many bytes this record would take, without keeping it: the head carries the window layout, so the sizes are needed
-// before anything is written.
-bool record_bytes(const SavedConversation& image, const std::vector<SessionKvSource>* kv,
-                  const std::vector<int32_t>& tokens, const SessionFileIdentity& id, size_t& bytes, std::string& why) {
+// Serialises this record once and hands the bytes back: the publish needs both the size (the head carries the window
+// layout) and the bytes themselves, and doing it twice was the largest cost of a publish that had no round trips to
+// blame.
+bool record_buffer(const SavedConversation& image, const std::vector<SessionKvSource>* kv, const SessionFileIdentity& id,
+                   std::string& out, std::string& why) {
     RamSink sink;
     SessionStatus st;
     size_t payload = 0;
     const bool wrote = kv ? session_stream_write(sink, image, *kv, id, payload, why, &st)
                           : session_stream_write(sink, image, id, payload, why, &st);
     if (!wrote) return false;
-    bytes = sink.bytes().size();
-    (void) tokens;
+    out = sink.bytes();
     return true;
 }
 
@@ -531,7 +531,7 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
     // once just to learn its size, and the send pass does both again - that is the first thing to measure before
     // anyone tunes a transfer that may not be the cost at all.
     auto phase_t = t0;
-    int64_t shape_ms = 0, head_ms = 0, send_ms = 0;
+    int64_t head_ms = 0, send_ms = 0;
     auto mark = [&phase_t](int64_t& into) {
         const auto now = std::chrono::steady_clock::now();
         into = std::chrono::duration_cast<std::chrono::milliseconds>(now - phase_t).count();
@@ -547,6 +547,10 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
         for (size_t i = 0; i < known.size() && i < layout.size(); ++i) layout[i] = known[i];
     }
     size_t widest = 0;   // the largest window this publish adds, for the one hint below
+    int64_t written = 0;  // windows this publish sent: the ones the store did not hold yet
+    // One pass: each window is cut out of the state and serialised once, then sent.  The layout (and the warning that
+    // names the right STRATA_LMCACHE_BYTES_PER_TOKEN) comes out of the same bytes that go to the store, so a publish
+    // with nothing to send costs nothing, and a publish of N windows costs N extracts instead of 2N.
     for (int64_t i = already; i < total; ++i) {
         ChunkWindow window{i * chunk, chunk};
         SavedConversation piece;
@@ -557,14 +561,22 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
             stats_.connected = false;
             return false;
         }
-        size_t bytes = 0;
-        if (!record_bytes(piece, nullptr, tokens, id, bytes, why)) {
+        std::string body;
+        if (!record_buffer(piece, nullptr, id, body, why)) {
             ++stats_.failed;
             stats_.connected = false;
             return false;
         }
+        const size_t bytes = body.size();
         layout[size_t(i)] = uint8_t(layout_of(bytes, object));
         widest = std::max(widest, bytes);
+        int64_t parts = 0;
+        if (!put_body(*store_, body, tokens, window.first, window.first + chunk, chunk, 0, 0, {}, nullptr, why, parts)) {
+            ++stats_.failed;
+            stats_.connected = false;
+            return false;
+        }
+        ++written;
     }
     // A window that had to be cut means the object is smaller than the model's K/V: it works (the parts are put back
     // together on read) but every window costs several round trips instead of one.  Say what the knob should be, once
@@ -576,7 +588,7 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
                      "is written in parts; STRATA_LMCACHE_BYTES_PER_TOKEN=%lld, and %lld would make it one object\n",
                      (long long) chunk, widest, object, (long long) settings_.bytes_per_token, (long long) need);
     }
-    mark(shape_ms);
+    mark(send_ms);   // the one pass above: cut, serialise and send each new window
     // 2. the head: the running state at a checkpoint-aligned length.  A head is ~118 MB and a conversation grows a few
     //    hundred tokens a turn, so a head every turn fills the store within a long conversation's turns.  With
     //    STRATA_LMCACHE_HEAD_EVERY (default 16 K) a head is written when the conversation crosses a multiple of that,
@@ -674,35 +686,12 @@ bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector
         head_written = head_end;
     }
     mark(head_ms);
-    // 3. the windows the store does not hold yet.  Since a conversation only grows, the ones written by an earlier
-    //    publish are still there: writing them again would send the whole state on every turn.
-    int64_t written = 0;
-    for (int64_t i = already; i < total; ++i) {
-        ChunkWindow window{i * chunk, chunk};
-        SavedConversation piece;
-        const bool cut = kv ? chunk_extract_from(image, *kv, window, piece, why)
-                            : chunk_extract(image, window, piece, why);
-        if (!cut) {
-            ++stats_.failed;
-            stats_.connected = false;
-            return false;
-        }
-        int64_t parts = 0;
-        if (!put_record(*store_, piece, nullptr, tokens, window.first, window.first + chunk, chunk, 0, 0, {}, nullptr, id,
-                        why, parts)) {
-            ++stats_.failed;
-            stats_.connected = false;
-            return false;
-        }
-        ++written;
-    }
-    mark(send_ms);
     if (trace_keys_)
         std::fprintf(stderr,
-                     "strata serve: shared cache: publish timing: shape=%lld ms head=%lld ms send=%lld ms "
-                     "windows=%lld of %lld (%.1f ms/window)\n",
-                     (long long) shape_ms, (long long) head_ms, (long long) send_ms, (long long) written,
-                     (long long) total, written > 0 ? double(send_ms) / double(written) : 0.0);
+                     "strata serve: shared cache: publish timing: windows=%lld ms head=%lld ms, "
+                     "%lld of %lld windows sent (%.1f ms/window)\n",
+                     (long long) send_ms, (long long) head_ms, (long long) written, (long long) total,
+                     written > 0 ? double(send_ms) / double(written) : 0.0);
     remember_published(tokens, total, chunk, layout, head_written);
     if (written > 0) {
         ++stats_.published;
