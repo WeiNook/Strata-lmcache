@@ -333,6 +333,94 @@ int live_roundtrip(const std::string& endpoint, int chunks) {
 }
 }  // namespace
 
+
+// A reply tree, printed: what a newer server answers is not always what the last one did, and guessing a field name
+// from the Python dataclass is how a client ends up silently writing into the wrong place.
+static void dump_value(const msgpack::Value& v, int depth) {
+    const std::string pad(size_t(depth) * 2, ' ');
+    switch (v.kind) {
+        case msgpack::Value::Kind::nil: std::printf("%snil\n", pad.c_str()); break;
+        case msgpack::Value::Kind::boolean: std::printf("%sbool %d\n", pad.c_str(), v.b ? 1 : 0); break;
+        case msgpack::Value::Kind::integer: std::printf("%sint %lld\n", pad.c_str(), (long long) v.i); break;
+        case msgpack::Value::Kind::real: std::printf("%sreal %g\n", pad.c_str(), v.r); break;
+        case msgpack::Value::Kind::str: std::printf("%sstr \"%s\"\n", pad.c_str(), v.s.c_str()); break;
+        case msgpack::Value::Kind::binary:
+            std::printf("%sbinary %zu bytes", pad.c_str(), v.s.size());
+            for (size_t k = 0; k < v.s.size() && k < 16; ++k) std::printf(" %02x", (unsigned char) v.s[k]);
+            std::printf("%s\n", v.s.size() > 16 ? " ..." : "");
+            break;
+        case msgpack::Value::Kind::array:
+            std::printf("%sarray[%zu]\n", pad.c_str(), v.arr.size());
+            for (const auto& e : v.arr) dump_value(e, depth + 1);
+            break;
+        case msgpack::Value::Kind::map:
+            std::printf("%smap[%zu]\n", pad.c_str(), v.obj.size());
+            for (const auto& kv : v.obj) {
+                std::printf("%s  %s:/n", pad.c_str(), kv.first.c_str());
+                dump_value(kv.second, depth + 2);
+            }
+            break;
+    }
+}
+
+// `lmcache_wire_test tcp://host:5555 dump`: the register reply and one prepare_store reply, verbatim.
+int dump_probe(const std::string& endpoint) {
+    Dealer d;
+    std::string why;
+    if (!d.connect(endpoint, why)) {
+        std::fprintf(stderr, "connect %s: %s\n", endpoint.c_str(), why.c_str());
+        return 2;
+    }
+    Rpc rpc(d);
+    rpc.set_timeout(5000);
+    msgpack::Value reply;
+    int64_t chunk = 0;
+    if (rpc.call(Op::get_chunk_size, {}, reply, why, 2000) && reply.as_int(chunk)) std::printf("chunk size: %lld\n", (long long) chunk);
+
+    ContextSpec spec;
+    spec.instance_id = 7777;
+    spec.model_name = "strata/dump";
+    spec.block_size = chunk > 0 ? chunk : 256;
+    spec.num_layers = 1;
+    spec.hidden_dim_size = 19531;
+    spec.num_physical_slots = chunk > 0 ? chunk : 256;
+    {
+        msgpack::Writer w = spec.encode();
+        std::vector<std::string> args{std::string(w.bytes().begin(), w.bytes().end())};
+        msgpack::Value r;
+        if (!rpc.call(Op::register_context, args, r, why, 3000)) {
+            std::fprintf(stderr, "register_context: %s\n", why.c_str());
+            return 2;
+        }
+        std::printf("=== register_context reply ===\n");
+        dump_value(r, 0);
+    }
+    // one prepare_store for a key, to see the slot table
+    std::vector<int32_t> ids(size_t(spec.block_size));
+    for (size_t k = 0; k < ids.size(); ++k) ids[k] = int32_t(k + 1);
+    CacheKey key;
+    key.model_name = spec.model_name;
+    key.token_bytes = pack_tokens(ids.data(), ids.size());
+    key.start = 0;
+    key.end = spec.block_size;
+    msgpack::Writer skipped;
+    skipped.array(0);
+    msgpack::Writer inst;
+    inst.integer(spec.instance_id);
+    msgpack::Writer k = key.encode();
+    std::vector<std::string> args{std::string(k.bytes().begin(), k.bytes().end()),
+                                  std::string(inst.bytes().begin(), inst.bytes().end()),
+                                  std::string(skipped.bytes().begin(), skipped.bytes().end())};
+    msgpack::Value r;
+    if (!rpc.call(Op::prepare_store, args, r, why, 3000)) {
+        std::fprintf(stderr, "prepare_store: %s\n", why.c_str());
+        return 2;
+    }
+    std::printf("=== prepare_store reply ===\n");
+    dump_value(r, 0);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     golden_scalars();
     golden_key();
@@ -340,6 +428,7 @@ int main(int argc, char** argv) {
     golden_envelope();
     roundtrip_values();
     int rc = 0;
+    if (argc > 2 && std::string(argv[2]) == "dump") return dump_probe(argv[1]);
     if (argc > 1) rc = live(argv[1]);
     if (rc == 0 && argc > 2) rc = live_roundtrip(argv[1], std::atoi(argv[2]));
     std::printf("wire_selftest: %d checks, %d failed\n", checks, failures);
