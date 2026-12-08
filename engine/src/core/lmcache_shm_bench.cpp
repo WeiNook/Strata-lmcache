@@ -31,7 +31,8 @@ int main(int argc, char** argv) {
     std::printf("dir=%s objects=%d chunk=%lld object=%.1f MiB total=%.0f MiB\n", dir.c_str(), objects, (long long) ct,
                 double(bytes) / 1048576.0, double(bytes) * objects / 1048576.0);
 
-    std::vector<std::vector<int32_t>> ids(size_t(objects));
+    std::vector<std::vector<int32_t>> ids;
+    ids.resize(size_t(objects));
     for (int o = 0; o < objects; ++o) {
         ids[size_t(o)].resize(size_t(ct));
         for (int64_t t = 0; t < ct; ++t) ids[size_t(o)][size_t(t)] = int32_t(o) * 100000 + int32_t(t);
