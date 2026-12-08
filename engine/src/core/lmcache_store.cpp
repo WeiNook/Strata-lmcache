@@ -7,10 +7,6 @@
 #include <cstring>
 #include <thread>
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <unistd.h>
-
 namespace strata::core {
 namespace {
 // the wire layer's names, kept explicit so this file reads as "the store over the wire" and nothing else
@@ -126,17 +122,6 @@ public:
         msgpack::Writer w = spec.encode();
         std::vector<std::string> args{std::string(w.bytes().begin(), w.bytes().end())};
         if (!rpc_.call(Op::register_context, args, reply, why, 1500)) return lost("the store did not answer", why);
-        // The store may offer its L1 pool as a /dev/shm segment (`--shm-name`, and the pool fits /dev/shm).  When it
-        // does, prepare_store reserves a slot in it and this client writes the object straight there; the commit then
-        // carries an empty payload.  Two copies instead of four, and no Python-side decode.  No segment offered (or it
-        // cannot be mapped here) leaves the inline path below in charge.
-        {
-            const msgpack::Value* name = reply.find("shm_name");
-            const msgpack::Value* size = reply.find("pool_size");
-            int64_t pool = 0;
-            if (name != nullptr && !name->s.empty() && size != nullptr && size->as_int(pool) && pool > 0)
-                map_pool(name->s, size_t(pool));
-        }
         open_ = true;
         next_try_ = {};
         error_.clear();
@@ -145,11 +130,6 @@ public:
 
     void close() override {
         dealer_.close();
-        if (pool_ != nullptr) {
-            ::munmap(pool_, pool_bytes_);
-            pool_ = nullptr;
-            pool_bytes_ = 0;
-        }
         open_ = false;
     }
     bool opened() const override { return open_; }
@@ -188,38 +168,6 @@ public:
         };
         msgpack::Value reply;
         if (!rpc_.call(Op::prepare_store, args, reply, why, 6000)) return lost("the store did not answer", why);
-
-        // Shared-memory path (lmcache's transfer_context/shm.py): the reply reserves slots in the store's L1 pool, the
-        // client fills them, and the commit says only "done".  An empty slot list means the store already holds this
-        // chunk, which is a success, not a miss.
-        if (pool_ != nullptr) {
-            const msgpack::Value* ctx = reply.find("context");
-            const msgpack::Value* slots = ctx != nullptr ? ctx->find("slots") : nullptr;
-            if (slots != nullptr && slots->kind == msgpack::Value::Kind::array) {
-                if (slots->arr.empty()) return true;
-                const msgpack::Value& s0 = slots->arr.front();
-                int64_t off = -1, len = 0;
-                if (const msgpack::Value* po = s0.find("offset")) po->as_int(off);
-                if (const msgpack::Value* pl = s0.find("length")) pl->as_int(len);
-                if (off >= 0 && len > 0 && size_t(off) + size_t(len) <= pool_bytes_) {
-                    std::memcpy(static_cast<char*>(pool_) + off, data, std::min<size_t>(size_t(len), bytes));
-                    msgpack::Writer empty;
-                    empty.binary("", 0);
-                    std::vector<std::string> cargs{std::string(k.bytes().begin(), k.bytes().end()),
-                                                   std::string(inst.bytes().begin(), inst.bytes().end()),
-                                                   std::string(empty.bytes().begin(), empty.bytes().end())};
-                    msgpack::Value creply;
-                    if (!rpc_.call(Op::commit_store, cargs, creply, why, 12000))
-                        return lost("the store did not answer", why);
-                    bool stored = false;
-                    if (!creply.as_bool(stored) || !stored) {
-                        why = "the store refused the object";
-                        return false;
-                    }
-                    return true;
-                }
-            }
-        }
 
         // the object itself: one tile shaped exactly as the context that was registered
         msgpack::Writer env;
@@ -307,25 +255,8 @@ public:
         }
         if (success) {
             const msgpack::Value* data = reply.find("data");
-            std::string payload;
-            if (data != nullptr && !data->s.empty()) {
-                payload = data->s;
-            } else if (pool_ != nullptr) {
-                // With its L1 pool in shared memory the store hands back the slot, not the bytes: the object is already
-                // in the segment this client has mapped.
-                const msgpack::Value* ctx = reply.find("context");
-                const msgpack::Value* slots = ctx != nullptr ? ctx->find("slots") : nullptr;
-                if (slots != nullptr && slots->kind == msgpack::Value::Kind::array && !slots->arr.empty()) {
-                    const msgpack::Value& s0 = slots->arr.front();
-                    int64_t off = -1, len = 0;
-                    if (const msgpack::Value* po = s0.find("offset")) po->as_int(off);
-                    if (const msgpack::Value* pl = s0.find("length")) pl->as_int(len);
-                    if (off >= 0 && len > 0 && size_t(off) + size_t(len) <= pool_bytes_)
-                        payload.assign(static_cast<const char*>(pool_) + off, size_t(len));
-                }
-            }
-            if (!payload.empty()) {
-                const bool decoded = decode_envelope(payload, out, why);
+            if (data && !data->s.empty()) {
+                const bool decoded = decode_envelope(data->s, out, why);
                 // (a release, not part of the answer: bounded, and never allowed to fail the read)
                 rpc_.call(Op::commit_retrieve, args, ignored, release_why, 1500);
                 if (!decoded) return false;
@@ -404,18 +335,6 @@ private:
         return key;
     }
 
-    void map_pool(const std::string& name, size_t bytes) {
-        const int fd = ::shm_open(("/" + name).c_str(), O_RDWR, 0);
-        if (fd < 0) return;   // no segment: the inline path stays
-        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        ::close(fd);
-        if (p == MAP_FAILED) return;
-        pool_ = p;
-        pool_bytes_ = bytes;
-    }
-
-    void* pool_ = nullptr;   // the store's L1 pool, when it offers one as a shared memory segment
-    size_t pool_bytes_ = 0;
     std::string endpoint_, model_;
     int64_t per_token_;
     int64_t chunk_ = kChunkTokens;   // the store's --chunk-size, learned from get_chunk_size (see open())

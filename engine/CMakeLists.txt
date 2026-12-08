@@ -255,11 +255,6 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(lmcache_chunk_test src/core/lmcache_chunk_test.cpp src/core/lmcache_chunk.cpp)
   target_include_directories(lmcache_chunk_test PRIVATE include)
   add_test(NAME lmcache_chunk_test COMMAND lmcache_chunk_test)
-
-  # what the store client costs end to end, through the same code an engine runs (inline vs shared memory)
-  add_executable(lmcache_store_bench src/core/lmcache_store_bench.cpp src/core/lmcache_store.cpp
-                 src/core/lmcache_wire.cpp)
-  target_include_directories(lmcache_store_bench PRIVATE include)
 endif()
 
 if(STRATA_HIP_GFX906)
