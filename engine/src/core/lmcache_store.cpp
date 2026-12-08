@@ -92,12 +92,20 @@ public:
         if (!rpc_.call(Op::get_chunk_size, {}, reply, why, 1500)) return lost("the store did not answer", why);
         {
             int64_t chunk = 0;
-            if (reply.as_int(chunk) && chunk != kChunkTokens) {
-                why = "the store's chunk size is " + std::to_string(chunk) + ", this engine writes " +
-                      std::to_string(kChunkTokens);
-                dealer_.close();
-                error_ = why;
-                return false;
+            // The store's chunk size is the unit of every object, key and round trip, and it is a server setting
+            // (`lmcache server --chunk-size`): 256 by default, but a host that raised it means fewer, larger objects
+            // and proportionally fewer round trips.  The client follows the server instead of refusing it, as long as
+            // the answer is a sane power of two.  Changing it invalidates what is stored under the same namespace
+            // (the keys carry the chunk hashes), so both ends must agree and the store must be flushed.
+            if (reply.as_int(chunk) && chunk > 0) {
+                if (chunk < 64 || chunk > 8192 || (chunk & (chunk - 1)) != 0) {
+                    why = "the store's chunk size is " + std::to_string(chunk) +
+                          ", which is not a power of two between 64 and 8192";
+                    dealer_.close();
+                    error_ = why;
+                    return false;
+                }
+                chunk_ = chunk;
             }
         }
         // A fresh instance id per registration: the store keeps the shape a context was registered with and does not
@@ -107,10 +115,10 @@ public:
         ContextSpec spec;
         spec.instance_id = instance_ + epoch_++;
         spec.model_name = model_;
-        spec.block_size = kChunkTokens;
+        spec.block_size = chunk_;
         spec.num_layers = 1;
         spec.hidden_dim_size = per_token_;
-        spec.num_physical_slots = kChunkTokens;
+        spec.num_physical_slots = chunk_;
         msgpack::Writer w = spec.encode();
         std::vector<std::string> args{std::string(w.bytes().begin(), w.bytes().end())};
         if (!rpc_.call(Op::register_context, args, reply, why, 1500)) return lost("the store did not answer", why);
@@ -125,8 +133,8 @@ public:
         open_ = false;
     }
     bool opened() const override { return open_; }
-    size_t object_bytes() const override { return size_t(kChunkTokens) * size_t(per_token_); }
-    int64_t chunk_tokens() const override { return kChunkTokens; }
+    size_t object_bytes() const override { return size_t(chunk_) * size_t(per_token_); }
+    int64_t chunk_tokens() const override { return chunk_; }
 
     bool put_object(const std::vector<int32_t>& tokens, int64_t start, int64_t end, const void* data, size_t bytes,
                     std::string& why, const char* salt) override {
@@ -135,7 +143,7 @@ public:
         if (bytes > want) {
             why = "a record is " + std::to_string(bytes) + " bytes, more than the " + std::to_string(want) +
                   "-byte object: raise STRATA_LMCACHE_BYTES_PER_TOKEN by " +
-                  std::to_string((bytes - want + size_t(kChunkTokens) - 1) / size_t(kChunkTokens)) + " or more";
+                  std::to_string((bytes - want + size_t(chunk_) - 1) / size_t(chunk_)) + " or more";
             return false;
         }
         // a record shorter than the object is padded: the store holds one shape, whatever the record's own length
@@ -164,7 +172,7 @@ public:
         // the object itself: one tile shaped exactly as the context that was registered
         msgpack::Writer env;
         const TensorView tile{data, want};
-        encode_envelope(env, &tile, 1, 1, kChunkTokens, per_token_);
+        encode_envelope(env, &tile, 1, 1, chunk_, per_token_);
         msgpack::Writer data_wire;
         data_wire.binary(env.bytes().data(), env.bytes().size());
         std::vector<std::string> commit_args{
@@ -329,6 +337,7 @@ private:
 
     std::string endpoint_, model_;
     int64_t per_token_;
+    int64_t chunk_ = kChunkTokens;   // the store's --chunk-size, learned from get_chunk_size (see open())
     int64_t instance_;
     mutable int64_t epoch_ = 0;   // bumped per registration (see open)
     mutable uint64_t next_request_ = 1;   // make_key's transfer id: one per put/get, never reused
