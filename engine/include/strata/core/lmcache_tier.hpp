@@ -103,6 +103,14 @@ public:
     bool publish(const SavedConversation& image, const std::vector<SessionKvSource>& kv,
                  const std::vector<int32_t>& tokens, const SessionFileIdentity& id, std::string& why);
 
+    // Publish the windows in [start, end) and nothing else: no head, no layout pass, one object per window.  This is the
+    // path a long turn uses to hand the store each finished window as it is decoded, instead of the whole conversation
+    // when the turn ends - the same bytes, spread over the turn rather than charged to its last second.  `start` and
+    // `end` must be whole windows (multiples of the store's chunk size) of the same conversation.
+    bool publish_windows(const SavedConversation& image, const std::vector<SessionKvSource>& kv,
+                         const std::vector<int32_t>& tokens, int64_t start, int64_t end,
+                         const SessionFileIdentity& id, std::string& why);
+
     // Read a session back.  False + `why` for "the store has no session for this prefix" as well as for a real error;
     // `out` is untouched unless the whole stream was restored and validated.  A state that was computed for other
     // pictures is refused by the caller's own check (conversation_prefix), not here.
