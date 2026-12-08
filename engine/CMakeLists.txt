@@ -255,6 +255,10 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(lmcache_chunk_test src/core/lmcache_chunk_test.cpp src/core/lmcache_chunk.cpp)
   target_include_directories(lmcache_chunk_test PRIVATE include)
   add_test(NAME lmcache_chunk_test COMMAND lmcache_chunk_test)
+
+  # what the shared memory store costs on one host: not a test, a measurement anyone can repeat (docs/LMCACHE.md)
+  add_executable(lmcache_shm_bench src/core/lmcache_shm_bench.cpp src/core/lmcache_store.cpp src/core/lmcache_wire.cpp)
+  target_include_directories(lmcache_shm_bench PRIVATE include)
 endif()
 
 if(STRATA_HIP_GFX906)

@@ -3,9 +3,14 @@
 #include "strata/core/lmcache_wire.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <thread>
+
+#include <unistd.h>
 
 namespace strata::core {
 namespace {
@@ -353,6 +358,142 @@ private:
 std::unique_ptr<LmcacheStore> lmcache_zmq_store(std::string endpoint, std::string model_name, int64_t bytes_per_token,
                                                int64_t instance_id) {
     return std::make_unique<ZmqStore>(std::move(endpoint), std::move(model_name), bytes_per_token, instance_id);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The same interface over a directory on a shared memory filesystem (`shm:///dev/shm/strata-kv`).
+//
+// Same host only, and deliberately dumb: an object is one file named by a hash of (model, salt, token range), written
+// with a rename so a reader never sees half an object.  There is no index, no eviction and no lock - the filesystem
+// is the store, and the tmpfs size is the cap.  What it buys is the speed: no msgpack, no Python process, no ZMQ round
+// trip, so a window moves at memory speed instead of the ~300 MB/s a single-process Python store sustains.
+//
+// It is a cache: a file that is gone is a miss, never an error, and two engines on one host share the directory by
+// mounting it (docker: `--ipc=container:<id>`, or a tmpfs directory bind-mounted into both).
+class ShmStore : public LmcacheStore {
+public:
+    ShmStore(std::string dir, std::string model_name, int64_t bytes_per_token, int64_t chunk)
+        : dir_(std::move(dir)), model_(std::move(model_name)),
+          per_token_(std::max<int64_t>(1, bytes_per_token)), chunk_(chunk > 0 ? chunk : 1024) {}
+
+    bool open(std::string& why) override {
+        std::error_code ec;
+        std::filesystem::create_directories(dir_, ec);
+        if (ec) {
+            why = "cannot create " + dir_ + ": " + ec.message();
+            return false;
+        }
+        ok_ = true;
+        return true;
+    }
+    void close() override { ok_ = false; }
+    bool opened() const override { return ok_; }
+    size_t object_bytes() const override { return size_t(chunk_) * size_t(per_token_); }
+    int64_t chunk_tokens() const override { return chunk_; }
+
+    bool put_object(const std::vector<int32_t>& tokens, int64_t start, int64_t end, const void* data, size_t bytes,
+                    std::string& why, const char* salt) override {
+        if (!opened() && !open(why)) return false;
+        const std::string path = path_for(tokens, start, end, salt);
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        if (ec) {
+            why = "cannot create " + std::filesystem::path(path).parent_path().string() + ": " + ec.message();
+            return false;
+        }
+        const std::string tmp = path + ".tmp" + std::to_string(::getpid());
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) {
+            why = "cannot write " + tmp + ": " + std::strerror(errno);
+            return false;
+        }
+        const size_t wrote = std::fwrite(data, 1, bytes, f);
+        std::fclose(f);
+        if (wrote != bytes) {
+            std::remove(tmp.c_str());
+            why = "short write to " + tmp;
+            return false;
+        }
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+            const std::string err = std::strerror(errno);
+            std::remove(tmp.c_str());
+            why = "cannot rename into " + path + ": " + err;
+            return false;
+        }
+        return true;
+    }
+
+    bool get_object(const std::vector<int32_t>& tokens, int64_t start, int64_t end, std::string& out, bool& present,
+                    std::string& why, const char* salt) override {
+        present = false;
+        if (!opened() && !open(why)) return false;
+        const std::string path = path_for(tokens, start, end, salt);
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) {
+            present = false;   // not there is a miss, not a failure
+            return true;
+        }
+        const size_t want = object_bytes();
+        out.assign(want, '\0');
+        const size_t got = std::fread(&out[0], 1, want, f);
+        std::fclose(f);
+        out.resize(got);
+        present = got > 0;
+        if (!present) why = "empty object file " + path;
+        return true;
+    }
+
+private:
+    static uint64_t mix(uint64_t h, const void* data, size_t n) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    // One filename per object: model, salt, the token range and the tokens themselves, hashed twice so a collision
+    // would need two different 64-bit hashes to agree.
+    std::string path_for(const std::vector<int32_t>& tokens, int64_t start, int64_t end, const char* salt) const {
+        uint64_t h1 = 1469598103934665603ull, h2 = 1099511628211ull;
+        for (const char* p = model_.c_str(); *p; ++p) { h1 = mix(h1, p, 1); h2 = mix(h2, p, 1); }
+        for (const char* p = salt ? salt : ""; *p; ++p) { h1 = mix(h1, p, 1); h2 = mix(h2, p, 1); }
+        h1 = mix(h1, &start, sizeof start); h1 = mix(h1, &end, sizeof end);
+        h2 = mix(h2, &end, sizeof end); h2 = mix(h2, &start, sizeof start);
+        const size_t n = size_t(std::max<int64_t>(0, end - start));
+        if (start >= 0 && size_t(start) + n <= tokens.size()) {
+            h1 = mix(h1, tokens.data() + start, n * sizeof(int32_t));
+            h2 = mix(h2, tokens.data() + start, n * sizeof(int32_t));
+        }
+        char name[64];
+        std::snprintf(name, sizeof name, "%016llx-%016llx.bin", (unsigned long long) h1, (unsigned long long) h2);
+        char shard[3];
+        std::snprintf(shard, sizeof shard, "%02x", unsigned((h1 >> 56) & 0xff));
+        return dir_ + "/" + shard + "/" + name;
+    }
+
+    std::string dir_;
+    std::string model_;
+    int64_t per_token_;
+    int64_t chunk_;
+    bool ok_ = false;
+};
+
+std::unique_ptr<LmcacheStore> lmcache_shm_store(std::string dir, std::string model_name, int64_t bytes_per_token,
+                                               int64_t chunk_tokens) {
+    return std::make_unique<ShmStore>(std::move(dir), std::move(model_name), bytes_per_token, chunk_tokens);
+}
+
+std::unique_ptr<LmcacheStore> lmcache_store_from_url(const std::string& url, const std::string& model_name,
+                                                    int64_t bytes_per_token, int64_t instance_id) {
+    static const std::string kShm = "shm://";
+    if (url.rfind(kShm, 0) == 0) {
+        const char* chunk_env = std::getenv("STRATA_LMCACHE_SHM_CHUNK");
+        const int64_t chunk = chunk_env ? std::atoll(chunk_env) : 0;
+        return lmcache_shm_store(url.substr(kShm.size()), model_name, bytes_per_token, chunk);
+    }
+    return lmcache_zmq_store(url, model_name, bytes_per_token, instance_id);
 }
 
 }  // namespace strata::core
