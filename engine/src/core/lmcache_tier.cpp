@@ -497,6 +497,61 @@ bool LmcacheTier::publish(const SavedConversation& image, const std::vector<Sess
     return publish_impl(image, &kv, tokens, id, why);       // the K/V is pulled from its owners as it goes
 }
 
+bool LmcacheTier::publish_windows(const SavedConversation& image, const std::vector<SessionKvSource>& kv,
+                                   const std::vector<int32_t>& tokens, int64_t start, int64_t end,
+                                   const SessionFileIdentity& id, std::string& why) {
+    if (!enabled()) return false;
+    why.clear();
+    if (int64_t(tokens.size()) < settings_.min_tokens) {
+        ++stats_.rejected;
+        why = "prefix of " + std::to_string(tokens.size()) + " tokens is below the cost gate (" +
+              std::to_string(settings_.min_tokens) + ")";
+        return false;
+    }
+    if (!store_->open(why)) {
+        stats_.connected = false;
+        ++stats_.failed;
+        return false;
+    }
+    const int64_t chunk = store_->chunk_tokens();
+    if (start < 0 || end > int64_t(tokens.size()) || start >= end || start % chunk != 0 || end % chunk != 0) {
+        why = "[" + std::to_string(start) + ", " + std::to_string(end) + ") is not a whole number of " +
+              std::to_string(chunk) + "-token windows";
+        return false;
+    }
+    int64_t written = 0;
+    for (int64_t i = start / chunk; i < end / chunk; ++i) {
+        ChunkWindow window{i * chunk, chunk};
+        SavedConversation piece;
+        if (!chunk_extract_from(image, kv, window, piece, why)) {
+            ++stats_.failed;
+            stats_.connected = false;
+            return false;
+        }
+        std::string body;
+        if (!record_buffer(piece, nullptr, id, body, why)) {
+            ++stats_.failed;
+            stats_.connected = false;
+            return false;
+        }
+        int64_t parts = 0;
+        if (!put_body(*store_, body, tokens, window.first, window.first + chunk, chunk, 0, 0, {}, nullptr, why, parts)) {
+            ++stats_.failed;
+            stats_.connected = false;
+            return false;
+        }
+        ++written;
+    }
+    // The store now holds everything up to `end`: the publish at the end of the turn then sends only what came after,
+    // and a reader on another instance can start from these windows before the head exists (it resumes from the next
+    // head, or recomputes - never from a wrong state).
+    remember_published(tokens, end / chunk, chunk, {}, 0);
+    ++stats_.published;
+    stats_.published_bytes += int64_t(written) * int64_t(store_->object_bytes());
+    stats_.connected = true;
+    return true;
+}
+
 bool LmcacheTier::publish_impl(const SavedConversation& image, const std::vector<SessionKvSource>* kv,
                                const std::vector<int32_t>& tokens, const SessionFileIdentity& id, std::string& why) {
     why.clear();

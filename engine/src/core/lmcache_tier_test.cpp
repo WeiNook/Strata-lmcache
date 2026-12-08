@@ -1524,11 +1524,39 @@ void a_head_is_written_once_per_span() {
 
 }  // namespace
 
+
+// Windows published while a turn is still decoding: no head, one object per window, and the publish at the end of the
+// turn then sends only what came after it - the same bytes, paid for during the turn instead of at its end.
+void windows_publish_as_the_turn_grows() {
+    Session s = make_session(1024);
+    auto store = std::make_unique<FakeStore>(per_token() + 64);
+    FakeStore* raw = store.get();
+    LmcacheTier tier(test_settings(), std::move(store));
+    const SessionFileIdentity id{0x0f0f0f0f0f0f0f0full, 0x1111111111111111ull};
+    std::string why;
+
+    check(tier.publish_windows(s.image, s.kv, s.tokens, 0, 512, id, why), "two windows publish on their own");
+    check(raw->puts == 2, "one object per window");
+    check(raw->head_puts == 0, "a window publish writes no head");
+    check(raw->max_end == 512, "the store holds the first two windows");
+
+    check(tier.publish_windows(s.image, s.kv, s.tokens, 512, 1024, id, why), "the next two windows publish too");
+    check(raw->puts == 4 && raw->max_end == 1024, "four windows, up to the end of the turn");
+
+    // The end-of-turn publish must not send those windows again: only the head is left to write.
+    check(tier.publish(s.image, s.kv, s.tokens, id, why), "the end-of-turn publish still writes the head");
+    check(raw->puts == 5 && raw->head_puts == 1, "no window was sent twice");
+
+    check(!tier.publish_windows(s.image, s.kv, s.tokens, 0, 300, id, why), "a partial window is refused");
+    check(!tier.publish_windows(s.image, s.kv, s.tokens, 1024, 1024, id, why), "an empty range is refused");
+}
+
 int main(int argc, char** argv) {
     settings_surface();
     info_lines();
     publish_restore_roundtrip();
     only_new_windows_are_sent();
+    windows_publish_as_the_turn_grows();
     cost_gate_refuses_short_prefixes();
     restore_gate_refuses_short_prefixes();
     restore_gate_boundary();
