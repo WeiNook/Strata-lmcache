@@ -114,6 +114,29 @@ Because these are ordinary engine settings, all three delivery paths work with n
 `env` block, a compose/`docker run -e`, or the settings page. `docs/SETTINGS.md` is generated from the same register, so
 `python tools/settings_register.py --check` keeps code and documentation in step.
 
+## With the tier off, nothing changes
+
+`STRATA_LMCACHE` empty means the feature does not exist as far as a request is concerned, and that is not a promise, it
+is where the guards sit:
+
+| the code that only runs with a store | why it cannot run without one |
+|---|---|
+| the tiers themselves (`lmcache_tier`, `lmcache_pub`) | created inside `if (lmcache_settings().enabled)`, so both are null |
+| the read before a prefill | `if (!from_ssd && lmcache_tier && ...)` - a null tier is the whole condition |
+| the publish after a response | `if (lmcache_primary && ...)`, and `lmcache_primary` starts with `lmcache_tier != nullptr` |
+| the publish on eviction | `if (spill.enabled() && !lmcache_primary)` - with no store this is the SSD branch, unchanged; the call inside it returns at `if (!lmcache_pub)` |
+| `park_current_body`'s early return | `(!conversations.enabled() && !lmcache_primary)` reduces to the old `!conversations.enabled()` |
+| `LmcacheTier::publish_windows` | first line: `if (!enabled()) return false;` |
+| `ZmqStore::open` (chunk size, registration) | only ever reached through a tier that exists |
+
+`lmcache_tier_test` keeps it that way: `disabled_tier_does_nothing` publishes, publishes a window and restores against
+a fake store and then checks `puts == 0` - a tier that is off does not even open the store.
+
+One thing is not behind a runtime switch: `tools/docker/Dockerfile.src` now builds with
+`-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=$ORIGIN`. That is about the binary's own library search path,
+not about the tier: without it the packaging step refuses the engine (`refusing to package: ... RUNPATH`) because the
+binary looks for libraries in the build machine's CUDA directory.
+
 ## Build an image that carries it
 
 The tier is part of the engine binary (`engine/src/core/lmcache_wire.cpp`, `lmcache_store.cpp`, `lmcache_tier.cpp`,
