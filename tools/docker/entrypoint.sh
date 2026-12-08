@@ -15,6 +15,8 @@
 #   PARALLEL      requests answered at the same time, 1 to 8 (empty: fit to the card)
 #   VISION        off | on | gpu | cpu  (pictures; the picture reader file is downloaded with the model)
 #   KV            int8 | q4_0 | k8v4 | fp16  (conversation memory format)
+#   CONVERSATION_CACHE_MIB    RAM for parked conversations (default: sized from free RAM, up to 8192; 0 = off)
+#   CONVERSATION_CACHE_SLOTS  how many parked conversations are kept (default 4)
 #   DRAFTING      auto | mtp | dflash2 | off  (which drafter guesses ahead)
 #   DRAFT_VOCAB   cjk | en | cyrillic | fr | latin  (which tokens the drafter may guess; every one but cjk keeps English and code)
 #   GPU / GPUS    card numbers, e.g. 0 or 0,1 (empty or "all": the engine's choice)
@@ -220,6 +222,11 @@ legacy_models_guard "$model_path" "${STRATA_LEGACY_MODELS:-/data/models}"
 [ -n "${CONTEXT:-}" ]     && { set -- "$@" --context "$CONTEXT"; have=1; }
 [ -n "${PARALLEL:-}" ] && [ "${PARALLEL}" != "auto" ] && { set -- "$@" --parallel "$PARALLEL"; have=1; }
 [ -n "${KV:-}" ]          && { set -- "$@" --kv "$KV"; have=1; }
+# The in-process conversation cache: how much RAM the parked conversations may hold and how many of them.  Both are
+# settings the preset carries, so a preset rebuilt by an image update loses them; naming them here keeps a
+# `docker run -e` deployment able to state them again without editing the preset file inside /data.
+[ -n "${CONVERSATION_CACHE_MIB:-}" ] && { set -- "$@" --conversation-cache-mib "$CONVERSATION_CACHE_MIB"; have=1; }
+[ -n "${CONVERSATION_CACHE_SLOTS:-}" ] && { set -- "$@" --conversation-cache-slots "$CONVERSATION_CACHE_SLOTS"; have=1; }
 if [ -n "${VISION:-}" ]; then
   case "$(printf '%s' "$VISION" | tr 'A-Z' 'a-z')" in
     off|no|false|0) v=off ;; on|yes|true|1) v=on ;; gpu) v=gpu ;; cpu) v=cpu ;;
