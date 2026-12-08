@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -191,6 +192,30 @@ int main() {
     a_middle_window();
     refusals();
     shapes_the_code_does_not_know();
+    // What "publish while decoding" would cost per window: cut one 256-token window out of a conversation the size of a
+    // long agent turn, on the layer count of a large model.  A window is published once per 256 decoded tokens, so this
+    // number is compared with 256 tokens of decode time (256 / tok/s), not with a request.
+    {
+        const int layers = 48;
+        SavedConversation big = make_image(8192, layers);
+        std::string why;
+        const int n = 16;
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t bytes = 0;
+        int ok = 0;
+        for (int i = 0; i < n; ++i) {
+            SavedConversation piece;
+            if (!chunk_extract(big, ChunkWindow{int64_t(i) * 256, 256}, piece, why)) break;
+            bytes += piece.bytes();
+            ++ok;
+        }
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (ok > 0 && secs > 0)
+            std::printf("extract: %d windows, 256 tokens, %d layers = %.0f KiB each: %.3f ms/window, %.0f MiB/s\n", ok,
+                        layers, double(bytes) / ok / 1024.0, secs * 1000.0 / ok, double(bytes) / 1048576.0 / secs);
+        else
+            std::printf("extract: could not cut a window (%s)\n", why.c_str());
+    }
     std::printf("lmcache_chunk_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
