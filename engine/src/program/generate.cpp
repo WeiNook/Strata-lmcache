@@ -250,6 +250,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <cmath>
 #include <limits>
 #include <cstdio>
+#include <random>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -15111,7 +15112,11 @@ int main(int argc, char** argv) {
         std::mutex lmcache_pub_mu;
         if (const auto lc = strata::core::lmcache_settings(); lc.enabled) {
             const std::string name = lc.model.empty() ? std::string("strata") : lc.model;
-            const int64_t instance = (int64_t) (std::chrono::steady_clock::now().time_since_epoch().count() & 0x7fffffff);
+            // A random 63-bit id per process.  The store keys its registrations by it (two per engine: this id and its
+            // mirror above for the writer), so it only has to not repeat; the clock was a poor source - the low 31 bits
+            // of a nanosecond counter repeat every 2.1 s, so engines started a couple of seconds apart shared one.
+            std::random_device rd;
+            const int64_t instance = int64_t(((uint64_t(rd()) << 32) | uint64_t(rd())) & 0x7fffffffffffffffULL);
             lmcache_tier = std::make_unique<strata::core::LmcacheTier>(
                 lc, strata::core::lmcache_zmq_store(lc.rpc, name, lc.bytes_per_token, instance));
             lmcache_pub = std::make_unique<strata::core::LmcacheTier>(
