@@ -31,6 +31,20 @@ side**. The three places a CUDA version *does* matter are all avoided here:
 * NIXL/RDMA and GDS transports need extra kernel modules - not used;
 * LMCache's own `c_cops` extension must be built with the same CUDA major as torch - we run a prebuilt CPU wheel.
 
+### Which engines have it
+
+**The CUDA engine (`engine/src/program/generate.cpp`) only.** The tier itself - `lmcache_tier`, `lmcache_store`,
+`lmcache_wire`, `lmcache_chunk` - is platform-neutral C++ with no CUDA in it, but the integration (settings, the two
+tier objects, the read before a prefill, the publish after a response, the eviction feed) lives in that file, and the
+SYCL tree (`engine/sycl/src/program/generate.cpp`, the AMD and Intel builds) does not have it: an AMD or Intel build
+runs with `STRATA_LMCACHE` unset as far as the code is concerned, and ignores the setting.
+
+That is a wiring gap, not a defect: the store is CPU-only and speaks plain bytes, so nothing it does is
+NVIDIA-specific. Closing it means the same changes in the SYCL `generate.cpp` (the settings block, the two tier
+objects, the restore hook before the prompt pass, `lmcache_publish` on the response path and on eviction) plus a run
+of `lmcache_tier_test` there. Until then the setting belongs to the CUDA builds, and a PR that adds the tier upstream
+should say so in its description rather than leave it to be discovered.
+
 ## Build the store image
 
 `tools/lmcache/store.Dockerfile` builds it: `python:3.11-slim` + CPU-only torch + a pinned `lmcache` (2.7 GB).
