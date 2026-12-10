@@ -255,6 +255,11 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
 
   # a parked conversation cut into token windows and put back together: the bytes of token t at the offset they came
   # from, which is what makes publishing only the new windows possible
+  # the client over a store that is restarted underneath it: keepalive, reconnect, no engine restart needed
+  add_executable(lmcache_store_live src/core/lmcache_store_live.cpp src/core/lmcache_store.cpp src/core/lmcache_wire.cpp)
+  target_include_directories(lmcache_store_live PRIVATE include)
+  target_link_libraries(lmcache_store_live PRIVATE Threads::Threads)
+
   add_executable(lmcache_chunk_test src/core/lmcache_chunk_test.cpp src/core/lmcache_chunk.cpp)
   target_include_directories(lmcache_chunk_test PRIVATE include)
   add_test(NAME lmcache_chunk_test COMMAND lmcache_chunk_test)

@@ -3,8 +3,10 @@
 #include "strata/core/lmcache_wire.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 namespace strata::core {
@@ -62,7 +64,10 @@ public:
           per_token_(std::max<int64_t>(1, bytes_per_token) + kObjectSlackBytesPerToken),
           instance_(instance_id), rpc_(dealer_) {}
 
+    ~ZmqStore() override { close(); }   // the keepalive thread holds a reference to this
+
     bool open(std::string& why) override {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (open_) return true;
         // A store that has just failed is not tried again on every call.  A wedged one (its ZMQ plane still accepts
         // connections, its dispatcher does not answer - LMCache 0.5.7 does this after an internal error) would
@@ -89,7 +94,8 @@ public:
         // completes the ZMTP handshake and then says nothing is a store whose dispatcher is gone, and continuing to
         // register over it is what turned one dead store into half a minute per request.
         msgpack::Value reply;
-        if (!rpc_.call(Op::get_chunk_size, {}, reply, why, 1500)) return lost("the store did not answer", why);
+        if (!rpc_.call(Op::get_chunk_size, {}, reply, why, kHandshakeMs))
+            return lost("the store did not answer", why);
         {
             int64_t chunk = 0;
             // The store's chunk size is the unit of every object, key and round trip, and it is a server setting
@@ -113,7 +119,12 @@ public:
         // every later commit failing on the server side, where the caller can only see a timeout.  The id is not part of
         // an object's key (that is the chunk hash, the model and the salt), so a new one loses nothing.
         ContextSpec spec;
-        spec.instance_id = instance_ + epoch_++;
+        // The id every later call must carry.  A reconnect registers under a fresh id (the store keeps the shape a
+        // context was registered with and does not replace it), and the calls that follow have to name THAT one: sending
+        // the original id made every operation after a store restart fail with "non-GPU context not registered", which
+        // the server answers with no reply at all - so the client could only time out (found on a restarted store).
+        reg_id_ = instance_ + epoch_++;
+        spec.instance_id = reg_id_;
         spec.model_name = model_;
         spec.block_size = chunk_;
         spec.num_layers = 1;
@@ -121,14 +132,21 @@ public:
         spec.num_physical_slots = chunk_;
         msgpack::Writer w = spec.encode();
         std::vector<std::string> args{std::string(w.bytes().begin(), w.bytes().end())};
-        if (!rpc_.call(Op::register_context, args, reply, why, 1500)) return lost("the store did not answer", why);
+        if (!rpc_.call(Op::register_context, args, reply, why, kHandshakeMs))
+            return lost("the store did not answer", why);
         open_ = true;
         next_try_ = {};
+        failures_ = 0;
+        last_io_ = std::chrono::steady_clock::now();
+        start_beat();
         error_.clear();
         return true;
     }
 
     void close() override {
+        beat_stop_ = true;
+        if (beat_.joinable() && beat_.get_id() != std::this_thread::get_id()) beat_.join();   // it may hold the lock
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         dealer_.close();
         open_ = false;
     }
@@ -138,6 +156,8 @@ public:
 
     bool put_object(const std::vector<int32_t>& tokens, int64_t start, int64_t end, const void* data, size_t bytes,
                     std::string& why, const char* salt) override {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        Touch touch{last_io_};
         if (!open_ && !open(why)) return false;
         const size_t want = object_bytes();
         if (bytes > want) {
@@ -159,7 +179,7 @@ public:
         msgpack::Writer skipped;
         skipped.array(0);
         msgpack::Writer inst;
-        inst.integer(instance_);
+        inst.integer(reg_id_ != 0 ? reg_id_ : instance_);
         msgpack::Writer k = key.encode();
         std::vector<std::string> args{
             std::string(k.bytes().begin(), k.bytes().end()),
@@ -193,10 +213,12 @@ public:
                     std::string& why, const char* salt) override {
         present = false;
         out.clear();
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        Touch touch{last_io_};
         if (!open_ && !open(why)) return false;
         const CacheKey key = make_key(tokens, start, end, salt);
         msgpack::Writer inst;
-        inst.integer(instance_);
+        inst.integer(reg_id_ != 0 ? reg_id_ : instance_);
         msgpack::Writer k = key.encode();
 
         // three steps, in this order: lookup takes the read lock (and starts a prefetch when the object is only in a
@@ -296,9 +318,15 @@ private:
     bool lost(const char* what, std::string& why) {
         dealer_.close();
         open_ = false;
-        next_try_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        // The first failure after a good connection is almost always a store that was restarted, which is back within
+        // seconds: retry on the very next call.  Only a store that keeps failing earns a pause, and a short one, so a
+        // restart is recovered by the next request instead of half a minute of it.
+        ++failures_;
+        const int wait = failures_ >= 2 ? 10 : 0;
+        next_try_ = std::chrono::steady_clock::now() + std::chrono::seconds(wait);
         if (why.empty()) why = what;
-        why += " (the connection was dropped; the store is tried again in 30 s)";
+        why += wait > 0 ? " (the connection was dropped; the store is tried again in " + std::to_string(wait) + " s)"
+                        : " (the connection was dropped; the next call reconnects)";
         error_ = why;
         return false;
     }
@@ -339,13 +367,58 @@ private:
     int64_t per_token_;
     int64_t chunk_ = kChunkTokens;   // the store's --chunk-size, learned from get_chunk_size (see open())
     int64_t instance_;
+    int64_t reg_id_ = 0;          // the id the store knows this process by, after open() (see there)
     mutable int64_t epoch_ = 0;   // bumped per registration (see open)
     mutable uint64_t next_request_ = 1;   // make_key's transfer id: one per put/get, never reused
     std::chrono::steady_clock::time_point next_try_{};   // after a failure: when the store is worth another try
     Dealer dealer_;
     Rpc rpc_;
-    bool open_ = false, opening_ = false;
+    // One socket, three users: the serve loop's reads, the writer thread's publishes, and the keepalive below.  The
+    // wire layer is not thread safe, so every one of them holds this; it is recursive because a caller reaches open()
+    // with it held.
+    std::recursive_mutex mu_;
+    std::chrono::steady_clock::time_point last_io_{};    // the last time this store answered anything
+    std::thread beat_;
+    std::atomic<bool> beat_stop_{true};
+    int failures_ = 0;                                   // consecutive failed handshakes, for the retry schedule
+    std::atomic<bool> open_{false};
+    bool opening_ = false;
     std::string error_;
+
+    // The store reaps a worker that has been silent (--worker-reap-timeout-seconds) and, for a store on another host,
+    // a middlebox may drop an idle connection long before that: either way the next request pays a timeout it did not
+    // need to.  A ping every kIdlePingS of silence keeps the registration and the connection alive, and is what makes
+    // a store restart recoverable without restarting the engines.
+    static constexpr int64_t kIdlePingS = 20;
+    // A store that is starting up answers late (the L1 pool of a 144 GB deployment is committed at start), and a
+    // handshake budget of 1.5 s turned every start into "not answering" and a 30 s silence after it.
+    static constexpr int64_t kHandshakeMs = 8000;
+
+    // Marks activity for the keepalive, on every path out of a call.
+    struct Touch {
+        std::chrono::steady_clock::time_point& t;
+        ~Touch() { t = std::chrono::steady_clock::now(); }
+    };
+
+    void start_beat() {
+        if (beat_.joinable()) return;
+        beat_stop_ = false;
+        beat_ = std::thread([this] {
+            while (!beat_stop_) {
+                for (int i = 0; i < 100 && !beat_stop_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                if (beat_stop_) break;
+                std::lock_guard<std::recursive_mutex> lk(mu_);
+                if (!open_) continue;
+                if (std::chrono::steady_clock::now() - last_io_ < std::chrono::seconds(kIdlePingS)) continue;
+                msgpack::Value reply;
+                std::string why;
+                last_io_ = std::chrono::steady_clock::now();
+                if (!rpc_.call(Op::ping, {}, reply, why, 3000)) {
+                    lost("the store stopped answering a keepalive", why);
+                }
+            }
+        });
+    }
 };
 
 }  // namespace
