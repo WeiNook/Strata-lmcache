@@ -56,7 +56,11 @@ int main(int argc, char** argv) {
         get_ms_sum += get_ms;
         const bool same = got && present && back.size() == bytes && std::memcmp(back.data(), blob.data(), bytes) == 0;
 
-        if (put) { ++ok; total_bytes += bytes; } else { ++failed; }
+        if (put) { ++ok; total_bytes += bytes; } else {
+            ++failed;
+            if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+                std::fprintf(stderr, "[%d] put failed: %s\n", i, why.c_str());
+        }
         if (same) ++exact;
         if (got && !present) ++misses;
 
