@@ -1,60 +1,73 @@
-// The client's behaviour over a store that goes away and comes back (docs/LMCACHE.md): one put every few seconds,
-// through the same ZmqStore the tier uses, while the store is restarted underneath it.  What it must show:
-//   * the puts before the restart succeed,
-//   * the put that lands while the store is down fails once and says so,
-//   * the next put reconnects and succeeds without anyone restarting the engine.
+// The client over a real store, two ways:
 //
-//   lmcache_store_live tcp://127.0.0.1:5555 [seconds] [interval]
+//   lmcache_store_live <url> <seconds> <interval>   a put (+ read back) every <interval> s for <seconds> s: the
+//                                                  keepalive / reconnect run, and what a store restart is tested with
+//   lmcache_store_live <url> <count> 0              <count> puts back to back: throughput, and the byte check
+//
+// <url> is `tcp://host:5555` (the record travels inside the commit) or `shm://host:5555` (the record is written into
+// the store's mapped L1 pool).  Every object is read back and compared, so a run that reports "byte-exact" for every
+// object is also a correctness test of both paths.
 #include "strata/core/lmcache_store.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s tcp://host:5555 [seconds] [interval_s]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s tcp://host:5555|shm://host:5555 [seconds|count] [interval_s | 0]\n", argv[0]);
         return 2;
     }
     const std::string endpoint = argv[1];
     const int seconds = argc > 2 ? std::atoi(argv[2]) : 60;
     const int interval = argc > 3 ? std::atoi(argv[3]) : 5;
-    // the URL decides the data plane: tcp:// carries the bytes, shm:// writes into the store's mapped pool
+    const bool bench = interval <= 0;
+
     auto store = strata::core::lmcache_store_from_url(endpoint, "strata/live", 19531, 4242);
+    const int64_t chunk = store->chunk_tokens();
+    const size_t bytes = store->object_bytes();
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> ids;
-    int ok = 0, failed = 0;
-    for (int t = 0; t < seconds; t += interval) {
-        const int64_t chunk = store->chunk_tokens();
-        const size_t bytes = store->object_bytes();
+    std::vector<char> blob(bytes, 'x');
+    int ok = 0, failed = 0, exact = 0, misses = 0;
+    size_t total_bytes = 0;
+
+    for (int i = 0; !bench ? true : i < seconds; ++i) {
         ids.resize(size_t(chunk));
-        for (int64_t k = 0; k < chunk; ++k) ids[size_t(k)] = int32_t(1000000 + t * 8 + k);   // new key each time
-        std::vector<char> blob(bytes, char('a' + (t % 26)));
+        for (int64_t k = 0; k < chunk; ++k) ids[size_t(k)] = int32_t(2000000 + i * 4096 + k);   // a new key each time
         std::string why;
         const auto s0 = std::chrono::steady_clock::now();
         const bool put = store->put_object(ids, 0, chunk, blob.data(), bytes, why, "live");
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count();
-        const int at = int(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        const double put_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count();
+
         std::string back;
         bool present = false;
         std::string read_why;
         const bool got = store->get_object(ids, 0, chunk, back, present, read_why, "live");
-        const bool exact = got && present && back.size() == bytes && std::memcmp(back.data(), blob.data(), bytes) == 0;
-        if (put) {
-            ++ok;
-            std::printf("[%3ds] put ok in %.1f ms, read %s\n", at, ms,
-                        !got ? ("FAILED: " + read_why).c_str() : !present ? "miss" : exact ? "byte-exact" : "DIFFERENT");
-        } else {
-            ++failed;
-            std::printf("[%3ds] put FAILED in %.1f ms: %s\n", at, ms, why.c_str());
+        const bool same = got && present && back.size() == bytes && std::memcmp(back.data(), blob.data(), bytes) == 0;
+
+        if (put) { ++ok; total_bytes += bytes; } else { ++failed; }
+        if (same) ++exact;
+        if (got && !present) ++misses;
+
+        if (!bench) {
+            const int at = int(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            std::printf("[%3ds] put %s %.1f ms, read %s\n", at, put ? "ok" : "FAILED", put_ms,
+                        !got ? ("FAILED: " + read_why).c_str() : !present ? "miss" : same ? "byte-exact" : "DIFFERENT");
+            std::fflush(stdout);
+            std::this_thread::sleep_for(std::chrono::seconds(interval));
+            if (at >= seconds) break;
         }
-        std::fflush(stdout);
-        std::this_thread::sleep_for(std::chrono::seconds(interval));
     }
-    std::printf("done: %d ok, %d failed\n", ok, failed);
-    return failed == 0 ? 0 : 0;   // the point is the pattern, not the count
+
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("%s: %d objects, %d ok, %d failed, %d byte-exact, %d miss, %.1f MiB in %.3f s = %.0f MiB/s\n",
+                bench ? "bench" : "run", ok + failed, ok, failed, exact, misses, double(total_bytes) / 1048576.0, secs,
+                secs > 0 ? double(total_bytes) / 1048576.0 / secs : 0.0);
+    return 0;
 }
