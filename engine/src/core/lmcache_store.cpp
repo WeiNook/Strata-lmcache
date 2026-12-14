@@ -216,12 +216,12 @@ public:
                     char* slot = static_cast<char*>(pool_) + off;
                     std::memset(slot, 0, std::min<size_t>(size_t(len), want));
                     std::memcpy(slot, data, std::min<size_t>(size_t(len), bytes));
-                    msgpack::Writer empty;
-                    empty.binary("", 0);
-                    std::vector<std::string> cargs{std::string(k.bytes().begin(), k.bytes().end()),
-                                                   std::string(inst.bytes().begin(), inst.bytes().end()),
-                                                   std::string(empty.bytes().begin(), empty.bytes().end())};
-                    const std::vector<std::string_view> cviews{cargs[0], cargs[1], cargs[2]};
+                    // The slot already holds the bytes, so the commit's payload is EMPTY - not a msgpack binary of
+                    // length zero.  LMCache's own shm client commits b"" (transfer_context/shm.py:208); a `c4 00`
+                    // there reads as "the client sent a payload", and the object is never marked as stored.
+                    const std::string_view key_view(reinterpret_cast<const char*>(k.bytes().data()), k.bytes().size());
+                    const std::string_view inst_v(reinterpret_cast<const char*>(inst.bytes().data()), inst.bytes().size());
+                    const std::vector<std::string_view> cviews{key_view, inst_v, std::string_view()};
                     if (!rpc_.call_views(Op::commit_store, cviews, reply, why, 12000))
                         return lost("the store did not answer", why);
                     bool stored = false;
