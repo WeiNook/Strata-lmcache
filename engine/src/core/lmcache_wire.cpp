@@ -83,6 +83,15 @@ void Writer::str(const std::string& s) {
     out_.insert(out_.end(), s.begin(), s.end());
 }
 
+uint8_t* Writer::binary_reserve(size_t n) {
+    if (n <= 0xff) { out_.push_back(0xc4); out_.push_back(uint8_t(n)); }
+    else if (n <= 0xffff) { out_.push_back(0xc5); put_be16(out_, uint16_t(n)); }
+    else { out_.push_back(0xc6); put_be32(out_, uint32_t(n)); }
+    const size_t at = out_.size();
+    out_.resize(at + n, 0);
+    return out_.data() + at;
+}
+
 void Writer::binary(const void* p, size_t n) {
     if (n <= 0xff) { out_.push_back(0xc4); out_.push_back(uint8_t(n)); }
     else if (n <= 0xffff) { out_.push_back(0xc5); put_be16(out_, uint16_t(n)); }
@@ -220,7 +229,7 @@ bool Dealer::connect(const std::string&, std::string& why) {
     why = "the LMCache client is not available on Windows in this build";
     return false;
 }
-bool Dealer::send(const std::vector<std::string>&, std::string& why) { why = "not connected"; return false; }
+bool Dealer::send(const std::vector<std::string_view>&, std::string& why) { why = "not connected"; return false; }
 bool Dealer::recv(std::vector<std::string>&, int, std::string& why) { why = "not connected"; return false; }
 bool Dealer::handshake(std::string&) { return false; }
 bool Dealer::write_all(const void*, size_t, std::string&) { return false; }
@@ -402,23 +411,29 @@ bool Dealer::handshake(std::string& why) {
     }
 }
 
-bool Dealer::send(const std::vector<std::string>& frames, std::string& why) {
+bool Dealer::send(const std::vector<std::string_view>& frames, std::string& why) {
     if (fd_ < 0) { why = "not connected"; return false; }
-    std::vector<uint8_t> buf;
+    // Each frame goes out as its header and then its body: a 5 MB payload is written from the caller's buffer, never
+    // copied into a send buffer first.  The extra writes are microseconds next to the payload.
     for (size_t i = 0; i < frames.size(); ++i) {
         const size_t n = frames[i].size();
         uint8_t flags = i + 1 < frames.size() ? kFlagMore : 0;
+        uint8_t hdr[9];
+        size_t hlen = 0;
         if (n > 255) {
             flags |= kFlagLong;
-            buf.push_back(flags);
-            put_be64(buf, n);
+            hdr[hlen++] = flags;
+            hdr[hlen++] = uint8_t(n >> 56); hdr[hlen++] = uint8_t(n >> 48); hdr[hlen++] = uint8_t(n >> 40);
+            hdr[hlen++] = uint8_t(n >> 32); hdr[hlen++] = uint8_t(n >> 24); hdr[hlen++] = uint8_t(n >> 16);
+            hdr[hlen++] = uint8_t(n >> 8); hdr[hlen++] = uint8_t(n);
         } else {
-            buf.push_back(flags);
-            buf.push_back(uint8_t(n));
+            hdr[hlen++] = flags;
+            hdr[hlen++] = uint8_t(n);
         }
-        buf.insert(buf.end(), frames[i].begin(), frames[i].end());
+        if (!write_all(hdr, hlen, why)) return false;
+        if (n != 0 && !write_all(frames[i].data(), n, why)) return false;
     }
-    return write_all(buf.data(), buf.size(), why);
+    return true;
 }
 
 bool Dealer::recv(std::vector<std::string>& frames, int timeout_ms, std::string& why) {
@@ -504,6 +519,17 @@ msgpack::Writer ContextSpec::encode() const {
     return w;
 }
 
+uint8_t* encode_envelope_head(msgpack::Writer& w, int64_t layers, int64_t slots, int64_t hidden, size_t payload) {
+    w.map(2);
+    w.str("version"); w.integer(1);
+    w.str("tensors"); w.array(1);
+    w.map(3);
+    w.str("dtype"); w.str("uint8");
+    w.str("shape"); w.array(3); w.integer(layers); w.integer(slots); w.integer(hidden);
+    w.str("data");
+    return w.binary_reserve(payload);
+}
+
 void encode_envelope(msgpack::Writer& w, const TensorView* tiles, size_t n, int64_t layers, int64_t slots,
                      int64_t hidden) {
     w.map(2);
@@ -533,13 +559,21 @@ bool decode_envelope(const std::string& payload, std::string& out, std::string& 
 
 bool Rpc::call(Op op, const std::vector<std::string>& payloads, msgpack::Value& reply, std::string& why,
                int timeout_ms) {
+    std::vector<std::string_view> views;
+    views.reserve(payloads.size());
+    for (const std::string& p : payloads) views.emplace_back(p);
+    return call(op, views, reply, why, timeout_ms);
+}
+
+bool Rpc::call(Op op, const std::vector<std::string_view>& payloads, msgpack::Value& reply, std::string& why,
+               int timeout_ms) {
     const int64_t uid = ++uid_;
     // one msgpack object per frame: [uid][op][payload...], which is what the server asserts on
     msgpack::Writer id_bytes;
     id_bytes.integer(uid);
     msgpack::Writer op_bytes;
     op_bytes.integer(int64_t(op));
-    std::vector<std::string> frames;
+    std::vector<std::string_view> frames;
     frames.reserve(payloads.size() + 2);
     frames.emplace_back(reinterpret_cast<const char*>(id_bytes.bytes().data()), id_bytes.bytes().size());
     frames.emplace_back(reinterpret_cast<const char*>(op_bytes.bytes().data()), op_bytes.bytes().size());

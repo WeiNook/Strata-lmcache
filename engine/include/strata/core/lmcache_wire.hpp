@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,9 @@ public:
     void real(double v);
     void str(const std::string& s);
     void binary(const void* p, size_t n);
+    // Writes the binary header for `n` bytes and returns the n bytes to fill in place: the caller copies its payload
+    // once, into the frame that is about to be sent, instead of building a buffer, wrapping it and copying it again.
+    uint8_t* binary_reserve(size_t n);
     void array(uint32_t n);
     void map(uint32_t n);
     const std::vector<uint8_t>& bytes() const { return out_; }
@@ -73,7 +77,9 @@ public:
     void close();
     bool connected() const { return fd_ >= 0; }
 
-    bool send(const std::vector<std::string>& frames, std::string& why);
+    // Frames are sent as they are: the header and the body of each go out with their own write, so a multi-megabyte
+    // payload is never copied into a send buffer.
+    bool send(const std::vector<std::string_view>& frames, std::string& why);
     // timeout_ms < 0 waits forever; 0 polls.  A closed socket or a broken frame is an error in `why`.
     bool recv(std::vector<std::string>& frames, int timeout_ms, std::string& why);
 
@@ -140,6 +146,9 @@ struct TensorView {
 // shape is the (layers, slots, hidden) the server validated at registration - the same numbers for every chunk.
 void encode_envelope(msgpack::Writer& w, const TensorView* tiles, size_t n, int64_t layers, int64_t slots,
                      int64_t hidden);
+// The one-tile envelope of an object with its payload left unwritten: the returned pointer is where the caller
+// puts the bytes, so the record is copied once - straight into the frame that is about to be sent.
+uint8_t* encode_envelope_head(msgpack::Writer& w, int64_t layers, int64_t slots, int64_t hidden, size_t payload);
 // prepare_retrieve's reply payload: the same envelope, decoded back into the caller's buffer.
 bool decode_envelope(const std::string& payload, std::string& out, std::string& why);
 
