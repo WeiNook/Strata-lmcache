@@ -38,8 +38,13 @@ int64_t env_int(const char* name, int64_t fallback, int64_t lo, int64_t hi) {
 
 std::string lmcache_http_from_rpc(const std::string& rpc) {
     std::string rest = rpc;
-    const std::string scheme = "tcp://";
-    if (rest.compare(0, scheme.size(), scheme) == 0) rest = rest.substr(scheme.size());
+    // `shm://` names the same store on the same host; only the data plane differs, so the report plane is derived the
+    // same way as for `tcp://`.
+    for (const char* scheme : {"tcp://", "shm://"})
+        if (rest.compare(0, std::strlen(scheme), scheme) == 0) {
+            rest = rest.substr(std::strlen(scheme));
+            break;
+        }
     if (rest.empty()) return {};
     const size_t colon = rest.rfind(':');
     const std::string host = colon == std::string::npos ? rest : rest.substr(0, colon);

@@ -59,10 +59,11 @@ bool lookup_hit(const msgpack::Value& v) {
 
 class ZmqStore : public LmcacheStore {
 public:
-    ZmqStore(std::string endpoint, std::string model_name, int64_t bytes_per_token, int64_t instance_id)
+    ZmqStore(std::string endpoint, std::string model_name, int64_t bytes_per_token, int64_t instance_id,
+             bool use_pool)
         : endpoint_(std::move(endpoint)), model_(std::move(model_name)),
           per_token_(std::max<int64_t>(1, bytes_per_token) + kObjectSlackBytesPerToken),
-          instance_(instance_id), rpc_(dealer_) {}
+          instance_(instance_id), use_pool_(use_pool), rpc_(dealer_) {}
 
     ~ZmqStore() override { close(); }   // the keepalive thread holds a reference to this
 
@@ -134,6 +135,10 @@ public:
         std::vector<std::string> args{std::string(w.bytes().begin(), w.bytes().end())};
         if (!rpc_.call(Op::register_context, args, reply, why, kHandshakeMs))
             return lost("the store did not answer", why);
+        // The shared-memory pool (`shm://`): the store hands out its L1 segment, and an object is written straight
+        // into the reserved slot instead of being carried inside the commit.  Only when asked for: a `tcp://` store is
+        // typically on another host, where the segment cannot be mapped anyway.
+        if (use_pool_) map_pool(reply);
         open_ = true;
         next_try_ = {};
         failures_ = 0;
@@ -148,6 +153,11 @@ public:
         if (beat_.joinable() && beat_.get_id() != std::this_thread::get_id()) beat_.join();   // it may hold the lock
         std::lock_guard<std::recursive_mutex> lk(mu_);
         dealer_.close();
+        if (pool_ != nullptr) {
+            ::munmap(pool_, pool_bytes_);
+            pool_ = nullptr;
+            pool_bytes_ = 0;
+        }
         open_ = false;
     }
     bool opened() const override { return open_; }
@@ -188,6 +198,36 @@ public:
         };
         msgpack::Value reply;
         if (!rpc_.call(Op::prepare_store, args, reply, why, 6000)) return lost("the store did not answer", why);
+
+        // Shared memory (`shm://`): prepare_store reserved a slot in the store's L1 pool, so the bytes go there and the
+        // commit carries nothing.  An empty slot list means the store already holds this chunk - a success, not a miss.
+        if (pool_ != nullptr) {
+            const msgpack::Value* ctx = reply.find("context");
+            const msgpack::Value* slots = ctx != nullptr ? ctx->find("slots") : nullptr;
+            if (slots != nullptr && slots->kind == msgpack::Value::Kind::array) {
+                if (slots->arr.empty()) return true;
+                const msgpack::Value& s0 = slots->arr.front();
+                int64_t off = -1, len = 0;
+                if (const msgpack::Value* po = s0.find("offset")) po->as_int(off);
+                if (const msgpack::Value* pl = s0.find("length")) pl->as_int(len);
+                if (off >= 0 && len > 0 && size_t(off) + size_t(len) <= pool_bytes_) {
+                    std::memcpy(static_cast<char*>(pool_) + off, data, std::min<size_t>(size_t(len), want));
+                    msgpack::Writer empty;
+                    empty.binary("", 0);
+                    std::vector<std::string> cargs{std::string(k.bytes().begin(), k.bytes().end()),
+                                                   std::string(inst.bytes().begin(), inst.bytes().end()),
+                                                   std::string(empty.bytes().begin(), empty.bytes().end())};
+                    if (!rpc_.call(Op::commit_store, cargs, reply, why, 12000))
+                        return lost("the store did not answer", why);
+                    bool stored = false;
+                    if (!reply.as_bool(stored) || !stored) {
+                        why = "the store refused the object";
+                        return false;
+                    }
+                    return true;
+                }
+            }
+        }
 
         // the object itself: one tile shaped exactly as the context that was registered
         msgpack::Writer env;
@@ -275,10 +315,27 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(told ? 50 : 20));
             }
         }
+        // Shared memory (`shm://`): the reply names the slot the object already occupies, so the bytes are read from
+        // the mapped pool instead of from `data`.  Same envelope either way - the decode below does not care.
+        std::string payload;
         if (success) {
             const msgpack::Value* data = reply.find("data");
-            if (data && !data->s.empty()) {
-                const bool decoded = decode_envelope(data->s, out, why);
+            if (data != nullptr && !data->s.empty()) {
+                payload = data->s;
+            } else if (pool_ != nullptr) {
+                const msgpack::Value* ctx = reply.find("context");
+                const msgpack::Value* slots = ctx != nullptr ? ctx->find("slots") : nullptr;
+                if (slots != nullptr && slots->kind == msgpack::Value::Kind::array && !slots->arr.empty()) {
+                    const msgpack::Value& s0 = slots->arr.front();
+                    int64_t off = -1, len = 0;
+                    if (const msgpack::Value* po = s0.find("offset")) po->as_int(off);
+                    if (const msgpack::Value* pl = s0.find("length")) pl->as_int(len);
+                    if (off >= 0 && len > 0 && size_t(off) + size_t(len) <= pool_bytes_)
+                        payload.assign(static_cast<const char*>(pool_) + off, size_t(len));
+                }
+            }
+            if (!payload.empty()) {
+                const bool decoded = decode_envelope(payload, out, why);
                 // (a release, not part of the answer: bounded, and never allowed to fail the read)
                 rpc_.call(Op::commit_retrieve, args, ignored, release_why, 1500);
                 if (!decoded) return false;
@@ -363,6 +420,25 @@ private:
         return key;
     }
 
+    // `non_cuda_context_meta`'s shm_name/pool_size: the store's L1 pool as a segment this process can map.
+    void map_pool(const msgpack::Value& register_reply) {
+        const msgpack::Value* name = register_reply.find("shm_name");
+        const msgpack::Value* size = register_reply.find("pool_size");
+        int64_t pool = 0;
+        if (name == nullptr || name->s.empty() || size == nullptr || !size->as_int(pool) || pool <= 0) return;
+        const int fd = ::shm_open(("/" + name->s).c_str(), O_RDWR, 0);
+        if (fd < 0) return;   // no segment: the inline path stays
+        void* p = ::mmap(nullptr, size_t(pool), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) return;
+        if (pool_ != nullptr) ::munmap(pool_, pool_bytes_);
+        pool_ = p;
+        pool_bytes_ = size_t(pool);
+    }
+
+    void* pool_ = nullptr;      // the store's L1 pool, when `shm://` asked for it
+    size_t pool_bytes_ = 0;
+    bool use_pool_ = false;
     std::string endpoint_, model_;
     int64_t per_token_;
     int64_t chunk_ = kChunkTokens;   // the store's --chunk-size, learned from get_chunk_size (see open())
@@ -425,7 +501,20 @@ private:
 
 std::unique_ptr<LmcacheStore> lmcache_zmq_store(std::string endpoint, std::string model_name, int64_t bytes_per_token,
                                                int64_t instance_id) {
-    return std::make_unique<ZmqStore>(std::move(endpoint), std::move(model_name), bytes_per_token, instance_id);
+    return std::make_unique<ZmqStore>(std::move(endpoint), std::move(model_name), bytes_per_token, instance_id, false);
+}
+
+std::unique_ptr<LmcacheStore> lmcache_store_from_url(const std::string& url, const std::string& model_name,
+                                                    int64_t bytes_per_token, int64_t instance_id) {
+    // `shm://host:port`: same store, same protocol, but the objects are written into its shared-memory pool (the host
+    // is still needed - register, prepare and commit are RPCs).  `tcp://host:port`: the bytes travel inside the commit,
+    // which is what a store on another machine can be given.
+    static const std::string kShm = "shm://";
+    if (url.rfind(kShm, 0) == 0)
+        return std::make_unique<ZmqStore>(url.substr(kShm.size()), model_name, bytes_per_token, instance_id, true);
+    static const std::string kTcp = "tcp://";
+    const std::string endpoint = url.rfind(kTcp, 0) == 0 ? url.substr(kTcp.size()) : url;
+    return std::make_unique<ZmqStore>(endpoint, model_name, bytes_per_token, instance_id, false);
 }
 
 }  // namespace strata::core

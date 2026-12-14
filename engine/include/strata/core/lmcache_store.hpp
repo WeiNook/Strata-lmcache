@@ -50,4 +50,9 @@ public:
 std::unique_ptr<LmcacheStore> lmcache_zmq_store(std::string endpoint, std::string model_name, int64_t bytes_per_token,
                                                int64_t instance_id);
 
+// `tcp://host:port` (bytes travel inside the commit) or `shm://host:port` (the store's L1 pool is mapped and an object
+// is written straight into the slot prepare_store reserved - same protocol, no payload).  A bare `host:port` is tcp.
+std::unique_ptr<LmcacheStore> lmcache_store_from_url(const std::string& url, const std::string& model_name,
+                                                    int64_t bytes_per_token, int64_t instance_id);
+
 }  // namespace strata::core
