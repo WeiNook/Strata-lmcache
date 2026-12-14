@@ -134,6 +134,9 @@ struct ContextSpec {
     std::string dtype_str = "uint8";
     bool use_mla = true;            // the shape without a K/V=2 dimension
     int64_t num_physical_slots = 256;
+    // 0.5.9 registers the context with the server's chunk size and validates the key's chunk-hash count against it
+    // ("Object missing required field `chunk_size`" is what a 0.5.9 store answers a 0.5.7-shaped registration).
+    int64_t chunk_size = 256;
     msgpack::Writer encode() const;
 };
 

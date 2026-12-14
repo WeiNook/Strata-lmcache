@@ -505,7 +505,7 @@ msgpack::Writer CacheKey::encode() const {
 
 msgpack::Writer ContextSpec::encode() const {
     msgpack::Writer w;
-    w.map(10);
+    w.map(11);
     w.str("instance_id"); w.integer(instance_id);
     w.str("model_name"); w.str(model_name);
     w.str("world_size"); w.integer(world_size);
@@ -516,6 +516,7 @@ msgpack::Writer ContextSpec::encode() const {
     w.str("use_mla"); w.boolean(use_mla);
     w.str("num_physical_slots"); w.integer(num_physical_slots);
     w.str("group_layouts"); w.array(0);
+    w.str("chunk_size"); w.integer(chunk_size);
     return w;
 }
 
