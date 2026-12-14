@@ -330,7 +330,7 @@ public:
         // the connection's lock).
         const char* bin = nullptr;   // the record as a view into `body`, when the reply carried it
         size_t bin_len = 0;
-        for (int attempt = 0; attempt < 4 && !success; ++attempt) {
+        for (int attempt = 0; attempt < 8 && !success; ++attempt) {
             if (!rpc_.call(Op::prepare_retrieve, args, reply, why, 1500, &body))
                 return lost("the store did not answer", why);
             // the reply is scanned where it lies: `success`, and the record as a view into those bytes
@@ -365,14 +365,14 @@ public:
                 // The prefetch is a job the lookup queued: a query that lands before it starts also answers no chunks.
                 // One zero is not enough to call it a miss - the same key answers a count microseconds later.
                 if (told && chunks <= 0) {
-                    if (attempt >= 2) {
+                    if (attempt >= 5) {
                         absent = true;
                         break;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(30));
                     continue;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(told ? 50 : 20));
+                std::this_thread::sleep_for(std::chrono::milliseconds(told ? 50 : 30));
             }
         }
         // Shared memory (`shm://`): the reply names the slot the object already occupies, so the bytes are read from
