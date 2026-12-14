@@ -13612,9 +13612,9 @@ int main(int argc, char** argv) {
             std::random_device rd;
             const int64_t instance = int64_t(((uint64_t(rd()) << 32) | uint64_t(rd())) & 0x7fffffffffffffffULL);
             lmcache_tier = std::make_unique<strata::core::LmcacheTier>(
-                lc, strata::core::lmcache_zmq_store(lc.rpc, name, lc.bytes_per_token, instance));
+                lc, strata::core::lmcache_store_from_url(lc.rpc, name, lc.bytes_per_token, instance));
             lmcache_pub = std::make_unique<strata::core::LmcacheTier>(
-                lc, strata::core::lmcache_zmq_store(lc.rpc, name, lc.bytes_per_token, instance ^ 0x5bd1e995));
+                lc, strata::core::lmcache_store_from_url(lc.rpc, name, lc.bytes_per_token, instance ^ 0x5bd1e995));
             std::fprintf(stderr, "strata serve: shared cache: %s",
                          strata::core::lmcache_info_line(lc, lmcache_tier->stats()).c_str());
         }

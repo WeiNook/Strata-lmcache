@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -22,7 +23,8 @@ int main(int argc, char** argv) {
     const std::string endpoint = argv[1];
     const int seconds = argc > 2 ? std::atoi(argv[2]) : 60;
     const int interval = argc > 3 ? std::atoi(argv[3]) : 5;
-    auto store = strata::core::lmcache_zmq_store(endpoint, "strata/live", 19531, 4242);
+    // the URL decides the data plane: tcp:// carries the bytes, shm:// writes into the store's mapped pool
+    auto store = strata::core::lmcache_store_from_url(endpoint, "strata/live", 19531, 4242);
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> ids;
     int ok = 0, failed = 0;
@@ -37,9 +39,15 @@ int main(int argc, char** argv) {
         const bool put = store->put_object(ids, 0, chunk, blob.data(), bytes, why, "live");
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count();
         const int at = int(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        std::string back;
+        bool present = false;
+        std::string read_why;
+        const bool got = store->get_object(ids, 0, chunk, back, present, read_why, "live");
+        const bool exact = got && present && back.size() == bytes && std::memcmp(back.data(), blob.data(), bytes) == 0;
         if (put) {
             ++ok;
-            std::printf("[%3ds] put ok in %.1f ms\n", at, ms);
+            std::printf("[%3ds] put ok in %.1f ms, read %s\n", at, ms,
+                        !got ? ("FAILED: " + read_why).c_str() : !present ? "miss" : exact ? "byte-exact" : "DIFFERENT");
         } else {
             ++failed;
             std::printf("[%3ds] put FAILED in %.1f ms: %s\n", at, ms, why.c_str());
