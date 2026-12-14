@@ -70,7 +70,10 @@ public:
              bool use_pool)
         : endpoint_(std::move(endpoint)), model_(std::move(model_name)),
           per_token_(std::max<int64_t>(1, bytes_per_token) + kObjectSlackBytesPerToken),
-          instance_(instance_id), use_pool_(use_pool), rpc_(dealer_) {}
+          instance_(instance_id), use_pool_(use_pool), rpc_(dealer_) {
+        if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+            std::fprintf(stderr, "strata lmcache: store %s, use_pool=%d\n", endpoint_.c_str(), use_pool ? 1 : 0);
+    }
 
     ~ZmqStore() override { close(); }   // the keepalive thread holds a reference to this
 
@@ -485,12 +488,30 @@ private:
 
     // `non_cuda_context_meta`'s shm_name/pool_size: the store's L1 pool as a segment this process can map.
     void map_pool(const msgpack::Value& register_reply) {
+        if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr) {
+            // what a 0.5.7 store actually answers at registration: the field names that map the pool are read off this
+            msgpack::Writer echo;
+            std::fprintf(stderr, "strata lmcache: register reply:");
+            for (const char* k : {"shm_name", "pool_size", "null_block_id", "chunk_size"}) {
+                const msgpack::Value* v = register_reply.find(k);
+                std::fprintf(stderr, " %s=%s", k, v == nullptr ? "(absent)" : (v->kind == msgpack::Value::Kind::str ? v->s.c_str() : "(other)"));
+            }
+            std::fprintf(stderr, "\n");
+        }
         const msgpack::Value* name = register_reply.find("shm_name");
         const msgpack::Value* size = register_reply.find("pool_size");
         int64_t pool = 0;
         if (name == nullptr || name->s.empty() || size == nullptr || !size->as_int(pool) || pool <= 0) return;
         const int fd = ::shm_open(("/" + name->s).c_str(), O_RDWR, 0);
-        if (fd < 0) return;   // no segment: the inline path stays
+        if (fd < 0) {
+            if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+                std::fprintf(stderr, "strata lmcache: shm_open /%s failed: %s (pool_size=%lld)\n", name->s.c_str(),
+                             std::strerror(errno), static_cast<long long>(pool));
+            return;   // no segment: the inline path stays
+        }
+        if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+            std::fprintf(stderr, "strata lmcache: shm_open /%s ok, pool_size=%lld\n", name->s.c_str(),
+                         static_cast<long long>(pool));
         void* p = ::mmap(nullptr, size_t(pool), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         ::close(fd);
         if (p == MAP_FAILED) return;
