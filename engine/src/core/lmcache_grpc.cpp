@@ -197,12 +197,30 @@ private:
         return acked;
     }
 
-    // HPACK, literal without indexing: 0x00, name length, name, value length, value.  No Huffman, no dynamic table.
+    // HPACK literal without indexing, new name (RFC 7541 6.2.2): the pattern 0000 shares its byte with a **4-bit**
+    // prefix name length, and the value is a string literal whose 7-bit prefix byte carries the Huffman flag (H=0
+    // here) - the first two attempts got these two widths the wrong way round, and the server answers a malformed
+    // block with "Failed huffman decoding metadata".
+    static void hpack_len(std::string& out, size_t n, unsigned prefix_bits, uint8_t prefix) {
+        const uint8_t mask = uint8_t((1u << prefix_bits) - 1u);
+        if (n < mask) {
+            out.push_back(char(prefix | uint8_t(n)));
+            return;
+        }
+        out.push_back(char(prefix | mask));
+        n -= mask;
+        while (n >= 128) {
+            out.push_back(char((n & 0x7f) | 0x80));
+            n >>= 7;
+        }
+        out.push_back(char(n));
+    }
+
     static void hpack_literal(std::string& out, const std::string& name, const std::string& value) {
-        out.push_back('\0');
-        out.push_back(char(name.size()));
+        out.push_back('\0');                   // 0000 0000: literal without indexing, new name
+        hpack_len(out, name.size(), 7, 0x00);   // name string literal, H=0
         out += name;
-        out.push_back(char(value.size()));
+        hpack_len(out, value.size(), 7, 0x00);   // value string literal, H=0
         out += value;
     }
 
@@ -216,14 +234,15 @@ private:
         hpack_literal(block, "te", "trailers");
         hpack_literal(block, "grpc-accept-encoding", "identity");
         hpack_literal(block, "user-agent", "strata-lmcache/1");
-        std::string framed;
-        uint32_t len = uint32_t(block.size());
-        framed.push_back(char((len >> 16) & 0xff));
-        framed.push_back(char((len >> 8) & 0xff));
-        framed.push_back(char(len & 0xff));
-        framed += block;
+        if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr) {
+            std::fprintf(stderr, "strata lmcache: h2 -> HEADERS %zu bytes:", block.size());
+            for (size_t q = 0; q < block.size() && q < 300; ++q) std::fprintf(stderr, " %02x", uint8_t(block[q]));
+            std::fprintf(stderr, "\n");
+        }
         (void)body_len;
-        return send_frame(0x1, 0x4, stream, framed, why);   // END_HEADERS; the body follows in DATA
+        // send_frame writes the frame header itself: a second 3-byte length in front of the HPACK block was the
+        // "Failed huffman decoding metadata" - the server read the length bytes as the start of the block.
+        return send_frame(0x1, 0x4, stream, block, why);   // END_HEADERS; the body follows in DATA
     }
 
     static std::string grpc_message(const std::string& body) {
@@ -284,9 +303,36 @@ private:
         }
     }
 
+    // The premable of every gRPC message on the wire: one compression byte, four bytes of big-endian length.
+    static void finalize(std::string& raw, std::string& answer) {
+        answer.clear();
+        size_t at = 0;
+        while (at + 5 <= raw.size() && raw[at] == 0) {
+            const uint32_t n = (uint32_t(uint8_t(raw[at + 1])) << 24) | (uint32_t(uint8_t(raw[at + 2])) << 16) |
+                               (uint32_t(uint8_t(raw[at + 3])) << 8) | uint8_t(raw[at + 4]);
+            if (at + 5 + n > raw.size()) break;
+            answer.append(raw, at + 5, n);
+            at += 5 + n;
+        }
+        if (answer.empty() && !raw.empty() && raw[0] != 0) answer = raw;
+    }
+
+    // grpc-status lives in the trailers.  The minimal HPACK here emits literal names without Huffman, so the text is
+    // visible in the block; a status is the first run of digits after "grpc-status".
+    static std::string status_of(const std::string& block) {
+        const size_t at = block.find("grpc-status");
+        if (at == std::string::npos) return "unknown";
+        size_t i = at + 11;              // the byte just after the name: the value-length byte
+        if (i < block.size()) ++i;        // skip it; the digits start here
+        std::string digits;
+        for (; i < block.size() && block[i] >= '0' && block[i] <= '9'; ++i) digits.push_back(block[i]);
+        return digits.empty() ? "unknown" : digits;
+    }
+
     bool read_answer(int32_t stream, std::string& answer, std::string& grpc_status, std::string& why) {
         answer.clear();
         grpc_status = "unknown";
+        std::string raw;
         for (;;) {
             char hdr[9];
             if (!read_exact(hdr, 9, why)) return false;
@@ -298,6 +344,14 @@ private:
                                  0x7fffffff;
             std::string payload(len, '\0');
             if (len > 0 && !read_exact(&payload[0], len, why)) return false;
+            if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr) {
+                std::fprintf(stderr, "strata lmcache: h2 <- type=0x%02x flags=0x%02x sid=%u len=%u", type, flags, sid, len);
+                if (type == 0x1 || type == 0x3 || type == 0x7) {
+                    std::fprintf(stderr, " | ");
+                    for (char ch : payload) std::fprintf(stderr, "%c", (ch >= 32 && ch < 127) ? ch : '.');
+                }
+                std::fprintf(stderr, "\n");
+            }
             if (type == 0x4 && (flags & 0x1) == 0) {   // SETTINGS
                 if (!send_frame(0x4, 0x1, 0, std::string(), why)) return false;
                 continue;
@@ -306,18 +360,30 @@ private:
                 if (!send_frame(0x6, 0x1, 0, payload, why)) return false;
                 continue;
             }
-            if (type == 0x1 && sid == uint32_t(stream)) {   // HEADERS: trailers carry grpc-status
+            if (type == 0x0 && sid == uint32_t(stream)) {   // DATA
+                raw += payload;
+                // give the window back as the bytes are consumed: a 4.77 MB record is larger than the 4 MiB this
+                // client advertises, and a server that never gets a WINDOW_UPDATE stalls with the rest unsent
+                if (len > 0 && (flags & 0x1) == 0) {
+                    std::string wu = {char((len >> 24) & 0x7f), char((len >> 16) & 0xff), char((len >> 8) & 0xff),
+                                      char(len & 0xff)};
+                    if (!send_frame(0x8, 0, 0, wu, why)) return false;
+                    if (!send_frame(0x8, 0, stream, wu, why)) return false;
+                }
                 if (flags & 0x1) {
-                    // END_STREAM on a HEADERS-only answer: read the status out of the (tiny) block
-                    const std::string s(payload);
-                    const size_t at = s.find("grpc-status");
-                    if (at != std::string::npos && at + 13 < s.size()) grpc_status = std::to_string(uint8_t(s[at + 13]));
+                    finalize(raw, answer);
+                    return true;
                 }
                 continue;
             }
-            if (type == 0x0 && sid == uint32_t(stream)) {   // DATA
-                answer += payload;
-                if (flags & 0x1) return true;
+            if (type == 0x1 && sid == uint32_t(stream)) {   // HEADERS: the final one carries grpc-status
+                if (flags & 0x4) {                          // END_HEADERS
+                    grpc_status = status_of(payload);
+                    if (flags & 0x1) {                      // END_STREAM: the stream is over
+                        finalize(raw, answer);
+                        return true;
+                    }
+                }
                 continue;
             }
             if (type == 0x7) {   // GOAWAY
@@ -337,6 +403,21 @@ private:
 // Posts one frame to a raw method and hands back what the server said.  It exists so the transport can be verified on its
 // own: "the connection and the gRPC framing work" and "the call was accepted" are different failures, and the answer's
 // grpc-status tells them apart long before a store class is involved.
+bool grpc_post(const std::string& endpoint, const std::string& full_path, const std::string& frame,
+               std::string& answer, std::string& grpc_status, std::string& why) {
+    std::string host = endpoint, port = "5555";
+    const std::string scheme = "grpc://";
+    if (host.rfind(scheme, 0) == 0) host = host.substr(scheme.size());
+    if (const size_t c = host.rfind(':'); c != std::string::npos) {
+        port = host.substr(c + 1);
+        host = host.substr(0, c);
+    }
+    H2 h2;
+    h2.set_authority(host + ":" + port);
+    if (!h2.connect(host, port, why)) return false;
+    return h2.post(full_path, frame, answer, grpc_status, why);
+}
+
 bool grpc_post_frame(const std::string& endpoint, const std::string& method, const std::string& frame, std::string& answer,
                      std::string& grpc_status, std::string& why) {
     std::string host = endpoint, port = "5555";
