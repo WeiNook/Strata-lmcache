@@ -151,6 +151,11 @@ void encode_envelope(msgpack::Writer& w, const TensorView* tiles, size_t n, int6
 uint8_t* encode_envelope_head(msgpack::Writer& w, int64_t layers, int64_t slots, int64_t hidden, size_t payload);
 // prepare_retrieve's reply payload: the same envelope, decoded back into the caller's buffer.
 bool decode_envelope(const std::string& payload, std::string& out, std::string& why);
+// The same decode without the intermediate tree: the record is copied once, straight out of the reply's bytes.
+bool decode_envelope_view(const char* data, size_t n, std::string& out, std::string& why);
+// prepare_retrieve's reply scanned in place: `success`, and the record as a view into the reply's bytes (none when the
+// object came from the store's shared pool instead).
+bool scan_retrieve_reply(const char* data, size_t n, bool& success, const char** bin, size_t* bin_len, std::string& why);
 
 // One RPC call: request frames, reply frames, and the decoded reply value.  `uid` is ours (any increasing number).
 class Rpc {
@@ -158,7 +163,12 @@ public:
     explicit Rpc(Dealer& d) : dealer_(d) {}
     // `payloads` are objects already appended to `w` — the caller keeps one Writer per call so a payload can be huge.
     bool call(Op op, const std::vector<std::string>& payloads, msgpack::Value& reply, std::string& why,
-              int timeout_ms = 30000);
+              int timeout_ms = 30000, std::string* body = nullptr);
+    // the same call with the payloads borrowed (the frames are written straight from the caller's buffers); `body`, when
+    // given, receives the reply's last frame verbatim, moved - the record is then decoded in place instead of through
+    // a tree that copies every byte of it
+    bool call(Op op, const std::vector<std::string_view>& payloads, msgpack::Value& reply, std::string& why,
+              int timeout_ms = 30000, std::string* body = nullptr);
     void set_timeout(int timeout_ms) { timeout_ms_ = timeout_ms; }
 private:
     Dealer& dealer_;

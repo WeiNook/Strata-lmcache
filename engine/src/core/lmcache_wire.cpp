@@ -543,6 +543,147 @@ void encode_envelope(msgpack::Writer& w, const TensorView* tiles, size_t n, int6
     }
 }
 
+
+namespace {
+// A reader that walks the envelope without building one: the reply of a retrieve carries the record as a msgpack binary
+// inside a fixed shape, and copying it into a Value first (then out of it) was two copies of every byte read.
+struct Scan {
+    const uint8_t* p;
+    const uint8_t* end;
+    bool ok = true;
+
+    uint8_t u8() { if (p >= end) { ok = false; return 0; } return *p++; }
+    uint64_t be(int n) {
+        uint64_t v = 0;
+        for (int i = 0; i < n; ++i) v = (v << 8) | u8();
+        return v;
+    }
+    // a str/bin header: length and whether it was a binary
+    uint64_t str_head(bool& bin) {
+        const uint8_t t = u8();
+        bin = (t == 0xc4 || t == 0xc5 || t == 0xc6);
+        if (t == 0xa0) return 0;   // empty fixstr
+        if ((t & 0xf0) == 0xa0) return t & 0x0f;
+        switch (t) {
+            case 0xc4: case 0xd9: return be(1);
+            case 0xc5: case 0xda: return be(2);
+            case 0xc6: case 0xdb: return be(4);
+            case 0xc0: return 0;   // nil, treated as empty
+            default: ok = false; return 0;
+        }
+    }
+    void skip() {
+        const uint8_t t = u8();
+        if (t <= 0x7f || t >= 0xe0 || t == 0xc0 || t == 0xc2 || t == 0xc3) return;   // fixint, nil, bool
+        if ((t & 0xf0) == 0xa0) { p += (t & 0x0f); return; }                         // fixstr
+        if ((t & 0xf0) == 0x90) { for (int i = t & 0x0f; i > 0 && ok; --i) skip(); return; }   // fixarray
+        if ((t & 0xf0) == 0x80) { for (int i = 2 * (t & 0x0f); i > 0 && ok; --i) skip(); return; }   // fixmap
+        switch (t) {
+            case 0xcc: case 0xd0: p += 1; return;
+            case 0xcd: case 0xd1: p += 2; return;
+            case 0xce: case 0xd2: case 0xca: p += 4; return;
+            case 0xcf: case 0xd3: case 0xcb: p += 8; return;
+            case 0xd9: case 0xc4: { const uint64_t n = be(1); p += n; return; }
+            case 0xda: case 0xc5: { const uint64_t n = be(2); p += n; return; }
+            case 0xdb: case 0xc6: { const uint64_t n = be(4); p += n; return; }
+            case 0xdc: { const uint64_t n = be(2); for (uint64_t i = 0; i < n && ok; ++i) skip(); return; }
+            case 0xdd: { const uint64_t n = be(4); for (uint64_t i = 0; i < n && ok; ++i) skip(); return; }
+            case 0xde: { const uint64_t n = be(2); for (uint64_t i = 0; i < 2 * n && ok; ++i) skip(); return; }
+            case 0xdf: { const uint64_t n = be(4); for (uint64_t i = 0; i < 2 * n && ok; ++i) skip(); return; }
+            default: ok = false; return;
+        }
+    }
+};
+}  // namespace
+
+
+// prepare_retrieve's reply, scanned in place: `success` and the record's bytes as a view into the reply.  The record is
+// then copied once (into the caller's buffer) instead of once into a Value and once more out of it.
+bool scan_retrieve_reply(const char* data, size_t n, bool& success, const char** bin, size_t* bin_len, std::string& why) {
+    Scan s{reinterpret_cast<const uint8_t*>(data), reinterpret_cast<const uint8_t*>(data) + n};
+    success = false;
+    *bin = nullptr;
+    *bin_len = 0;
+    const uint8_t t = s.u8();
+    uint64_t fields = 0;
+    if ((t & 0xf0) == 0x80) fields = 2 * (t & 0x0f);
+    else if (t == 0xde) fields = 2 * s.be(2);
+    else { why = "the retrieve reply is not a map"; return false; }
+    for (uint64_t i = 0; i < fields && s.ok; i += 2) {
+        bool kbin = false;
+        const uint64_t klen = s.str_head(kbin);
+        const char* key = reinterpret_cast<const char*>(s.p);
+        s.p += klen;
+        const std::string_view name(key, size_t(klen));
+        if (name == "success") {
+            const uint8_t b = s.u8();
+            success = b == 0xc3;
+        } else if (name == "data") {
+            bool is_bin = false;
+            const uint64_t len = s.str_head(is_bin);
+            if (is_bin && s.p + len <= s.end) {
+                *bin = reinterpret_cast<const char*>(s.p);
+                *bin_len = size_t(len);
+                s.p += len;
+            } else {
+                s.p += len;
+            }
+        } else {
+            s.skip();
+        }
+    }
+    if (!s.ok) { why = "the retrieve reply is truncated"; return false; }
+    return true;
+}
+
+bool decode_envelope_view(const char* data, size_t n, std::string& out, std::string& why) {
+    Scan s{reinterpret_cast<const uint8_t*>(data), reinterpret_cast<const uint8_t*>(data) + n};
+    const uint8_t t = s.u8();
+    uint64_t fields = 0;
+    if ((t & 0xf0) == 0x80) fields = 2 * (t & 0x0f);
+    else if (t == 0xde) fields = 2 * s.be(2);
+    else { why = "the envelope is not a map"; return false; }
+    out.clear();
+    for (uint64_t i = 0; i < fields && s.ok; i += 2) {
+        bool bin = false;
+        const uint64_t klen = s.str_head(bin);
+        const char* key = reinterpret_cast<const char*>(s.p);
+        s.p += klen;
+        const std::string_view name(key, size_t(klen));
+        if (name != "tensors") { s.skip(); continue; }
+        const uint8_t at = s.u8();
+        uint64_t count = 0;
+        if ((at & 0xf0) == 0x90) count = at & 0x0f;
+        else if (at == 0xdc) count = s.be(2);
+        else if (at == 0xdd) count = s.be(4);
+        else { why = "tensors is not an array"; return false; }
+        for (uint64_t k = 0; k < count && s.ok; ++k) {
+            const uint8_t mt = s.u8();
+            uint64_t mf = 0;
+            if ((mt & 0xf0) == 0x80) mf = 2 * (mt & 0x0f);
+            else if (mt == 0xde) mf = 2 * s.be(2);
+            else { why = "a tensor is not a map"; return false; }
+            for (uint64_t f = 0; f < mf && s.ok; f += 2) {
+                bool b = false;
+                const uint64_t kl = s.str_head(b);
+                const char* kname = reinterpret_cast<const char*>(s.p);
+                s.p += kl;
+                if (std::string_view(kname, size_t(kl)) == "data") {
+                    bool is_bin = false;
+                    const uint64_t len = s.str_head(is_bin);
+                    if (!is_bin || s.p + len > s.end) { why = "a tensor's data is not a binary of that length"; return false; }
+                    out.append(reinterpret_cast<const char*>(s.p), size_t(len));
+                    s.p += len;
+                } else {
+                    s.skip();
+                }
+            }
+        }
+    }
+    if (!s.ok) { why = "the envelope is truncated"; return false; }
+    return true;
+}
+
 bool decode_envelope(const std::string& payload, std::string& out, std::string& why) {
     msgpack::Value root;
     if (!msgpack::decode(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), root, why)) return false;
@@ -558,15 +699,15 @@ bool decode_envelope(const std::string& payload, std::string& out, std::string& 
 }
 
 bool Rpc::call(Op op, const std::vector<std::string>& payloads, msgpack::Value& reply, std::string& why,
-               int timeout_ms) {
+               int timeout_ms, std::string* body) {
     std::vector<std::string_view> views;
     views.reserve(payloads.size());
     for (const std::string& p : payloads) views.emplace_back(p);
-    return call(op, views, reply, why, timeout_ms);
+    return call(op, views, reply, why, timeout_ms, body);
 }
 
 bool Rpc::call(Op op, const std::vector<std::string_view>& payloads, msgpack::Value& reply, std::string& why,
-               int timeout_ms) {
+               int timeout_ms, std::string* body) {
     const int64_t uid = ++uid_;
     // one msgpack object per frame: [uid][op][payload...], which is what the server asserts on
     msgpack::Writer id_bytes;
@@ -603,6 +744,12 @@ bool Rpc::call(Op op, const std::vector<std::string_view>& payloads, msgpack::Va
         }
         why = "the server refused op " + std::to_string(int64_t(op)) + ": " + detail;
         return false;
+    }
+    // The last frame is the answer.  A caller that will read a record out of it asks for the bytes (`body`) instead of a
+    // tree: the frame is moved, and the record is then copied once, straight into the caller's buffer.
+    if (body != nullptr) {
+        *body = std::move(got.back());
+        return true;
     }
     const std::string& payload = got.back();
     if (!msgpack::decode(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), reply, why)) return false;

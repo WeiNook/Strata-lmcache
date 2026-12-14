@@ -282,6 +282,7 @@ public:
             std::string(inst.bytes().begin(), inst.bytes().end()),
         };
         msgpack::Value reply;
+        std::string body;   // the last reply frame, moved - the record is decoded straight out of it
         msgpack::Value ignored;
         std::string release_why;
         std::string last_err;   // what the store said when it answered success=false (kept for the log below)
@@ -291,10 +292,24 @@ public:
         // will not serve the object is better treated as a miss than waited on (this runs before the prefill, holding
         // the connection's lock).
         for (int attempt = 0; attempt < 4 && !success; ++attempt) {
-            if (!rpc_.call(Op::prepare_retrieve, args, reply, why, 1500)) return lost("the store did not answer", why);
-            const msgpack::Value* ok = reply.find("success");
-            success = ok && ok->b;
+            if (!rpc_.call(Op::prepare_retrieve, args, reply, why, 1500, &body))
+                return lost("the store did not answer", why);
+            // the reply is scanned where it lies: `success`, and the record as a view into those bytes
+            const char* bin = nullptr;
+            size_t bin_len = 0;
+            std::string scan_why;
+            if (!scan_retrieve_reply(body.data(), body.size(), success, &bin, &bin_len, scan_why)) {
+                why = scan_why;
+                success = false;
+            }
             if (!success) {
+                // the failure's own words come from the reply, which was not parsed when the caller asked for the bytes
+                if (reply.kind == msgpack::Value::Kind::nil && !body.empty()) {
+                    msgpack::Value tree;
+                    std::string tree_why;
+                    if (msgpack::decode(reinterpret_cast<const uint8_t*>(body.data()), body.size(), tree, tree_why))
+                        reply = tree;
+                }
                 if (const msgpack::Value* e = reply.find("error"); e && !e->s.empty()) last_err = e->s;
                 else if (const msgpack::Value* m = reply.find("message"); m && !m->s.empty()) last_err = m->s;
                 else if (!why.empty()) last_err = why;
@@ -314,25 +329,30 @@ public:
         }
         // Shared memory (`shm://`): the reply names the slot the object already occupies, so the bytes are read from
         // the mapped pool instead of from `data`.  Same envelope either way - the decode below does not care.
-        std::string payload;
-        if (success) {
-            const msgpack::Value* data = reply.find("data");
-            if (data != nullptr && !data->s.empty()) {
-                payload = data->s;
-            } else if (pool_ != nullptr) {
-                const msgpack::Value* ctx = reply.find("context");
-                const msgpack::Value* slots = ctx != nullptr ? ctx->find("slots") : nullptr;
-                if (slots != nullptr && slots->kind == msgpack::Value::Kind::array && !slots->arr.empty()) {
-                    const msgpack::Value& s0 = slots->arr.front();
-                    int64_t off = -1, len = 0;
-                    if (const msgpack::Value* po = s0.find("offset")) po->as_int(off);
-                    if (const msgpack::Value* pl = s0.find("length")) pl->as_int(len);
-                    if (off >= 0 && len > 0 && size_t(off) + size_t(len) <= pool_bytes_)
-                        payload.assign(static_cast<const char*>(pool_) + off, size_t(len));
+        // where the record is: the reply's bytes (`data`, a view), or the slot in the mapped pool (`shm://`).  In the
+        // pool case the reply carries no payload at all, so parsing it is cheap and the slot table is read from it.
+        const char* record = bin;
+        size_t record_len = bin_len;
+        if (success && record == nullptr && pool_ != nullptr) {
+            msgpack::Value tree;
+            std::string tree_why;
+            if (msgpack::decode(reinterpret_cast<const uint8_t*>(body.data()), body.size(), tree, tree_why)) reply = tree;
+            const msgpack::Value* ctx = reply.find("context");
+            const msgpack::Value* slots = ctx != nullptr ? ctx->find("slots") : nullptr;
+            if (slots != nullptr && slots->kind == msgpack::Value::Kind::array && !slots->arr.empty()) {
+                const msgpack::Value& s0 = slots->arr.front();
+                int64_t off = -1, len = 0;
+                if (const msgpack::Value* po = s0.find("offset")) po->as_int(off);
+                if (const msgpack::Value* pl = s0.find("length")) pl->as_int(len);
+                if (off >= 0 && len > 0 && size_t(off) + size_t(len) <= pool_bytes_) {
+                    record = static_cast<const char*>(pool_) + off;
+                    record_len = size_t(len);
                 }
             }
-            if (!payload.empty()) {
-                const bool decoded = decode_envelope(payload, out, why);
+        }
+        if (success && record != nullptr && record_len > 0) {
+            {
+                const bool decoded = decode_envelope_view(record, record_len, out, why);
                 // (a release, not part of the answer: bounded, and never allowed to fail the read)
                 rpc_.call(Op::commit_retrieve, args, ignored, release_why, 1500);
                 if (!decoded) return false;
