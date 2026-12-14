@@ -6,6 +6,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <mutex>
 #include <thread>
 
@@ -19,7 +22,10 @@ using lmc::Op;
 using lmc::Rpc;
 using lmc::TensorView;
 using lmc::decode_envelope;
+using lmc::decode_envelope_view;
 using lmc::encode_envelope;
+using lmc::encode_envelope_head;
+using lmc::scan_retrieve_reply;
 using lmc::pack_tokens;
 namespace msgpack = lmc::msgpack;
 
@@ -213,7 +219,8 @@ public:
                     std::vector<std::string> cargs{std::string(k.bytes().begin(), k.bytes().end()),
                                                    std::string(inst.bytes().begin(), inst.bytes().end()),
                                                    std::string(empty.bytes().begin(), empty.bytes().end())};
-                    if (!rpc_.call(Op::commit_store, cargs, reply, why, 12000))
+                    const std::vector<std::string_view> cviews{cargs[0], cargs[1], cargs[2]};
+                    if (!rpc_.call_views(Op::commit_store, cviews, reply, why, 12000))
                         return lost("the store did not answer", why);
                     bool stored = false;
                     if (!reply.as_bool(stored) || !stored) {
@@ -225,19 +232,28 @@ public:
             }
         }
 
-        // The object itself, built once: the envelope's header, then the record copied straight into the space that
-        // header declares (padded to the object's shape - the reserve is zero-filled).  The frame is then sent from
-        // this buffer, so a 4.8 MB object is copied once on the way out instead of five times.
+        // The frame is one buffer: msgpack binary -> envelope head -> the record, and the record is copied into place
+        // once.  (The commit's payload is a binary that *contains* the envelope, so the envelope's head is written
+        // first, once per store - it is the same for every object of this shape - and the payload follows it.)
+        if (env_head_.empty()) {
+            msgpack::Writer head;
+            size_t header_len = 0;
+            encode_envelope_head(head, 1, chunk_, per_token_, want, &header_len);
+            // header_len, not head.size(): the reserve zero-fills the payload's space, which is written below
+            env_head_.assign(reinterpret_cast<const char*>(head.bytes().data()), header_len);
+        }
         msgpack::Writer env;
         {
-            uint8_t* dst = encode_envelope_head(env, 1, chunk_, per_token_, want);
-            if (bytes) std::memcpy(dst, data, std::min<size_t>(bytes, want));
+            uint8_t* dst = env.binary_reserve(env_head_.size() + want);
+            std::memcpy(dst, env_head_.data(), env_head_.size());
+            if (bytes) std::memcpy(dst + env_head_.size(), data, std::min<size_t>(bytes, want));
         }
         const std::string_view k_view(reinterpret_cast<const char*>(k.bytes().data()), k.bytes().size());
         const std::string_view inst_view(reinterpret_cast<const char*>(inst.bytes().data()), inst.bytes().size());
         const std::string_view env_view(reinterpret_cast<const char*>(env.bytes().data()), env.bytes().size());
         const std::vector<std::string_view> commit_args{k_view, inst_view, env_view};
-        if (!rpc_.call(Op::commit_store, commit_args, reply, why, 8000)) return lost("the store did not answer", why);
+        if (!rpc_.call_views(Op::commit_store, commit_args, reply, why, 8000))
+            return lost("the store did not answer", why);
         bool stored = false;
         if (!reply.as_bool(stored) || !stored) {
             why = "the store refused the object";
@@ -291,12 +307,14 @@ public:
         // Four tries, a second and a half each: a prefetch from a slower tier lands in milliseconds, and a store that
         // will not serve the object is better treated as a miss than waited on (this runs before the prefill, holding
         // the connection's lock).
+        const char* bin = nullptr;   // the record as a view into `body`, when the reply carried it
+        size_t bin_len = 0;
         for (int attempt = 0; attempt < 4 && !success; ++attempt) {
             if (!rpc_.call(Op::prepare_retrieve, args, reply, why, 1500, &body))
                 return lost("the store did not answer", why);
             // the reply is scanned where it lies: `success`, and the record as a view into those bytes
-            const char* bin = nullptr;
-            size_t bin_len = 0;
+            bin = nullptr;
+            bin_len = 0;
             std::string scan_why;
             if (!scan_retrieve_reply(body.data(), body.size(), success, &bin, &bin_len, scan_why)) {
                 why = scan_why;
@@ -453,6 +471,7 @@ private:
         pool_bytes_ = size_t(pool);
     }
 
+    std::string env_head_;      // the envelope's header for this object shape, built once
     void* pool_ = nullptr;      // the store's L1 pool, when `shm://` asked for it
     size_t pool_bytes_ = 0;
     bool use_pool_ = false;
