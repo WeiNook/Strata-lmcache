@@ -176,13 +176,6 @@ public:
                   std::to_string((bytes - want + size_t(chunk_) - 1) / size_t(chunk_)) + " or more";
             return false;
         }
-        // a record shorter than the object is padded: the store holds one shape, whatever the record's own length
-        std::vector<uint8_t> padded;
-        if (bytes < want) {
-            padded.assign(want, 0);
-            if (bytes) std::memcpy(padded.data(), data, bytes);
-            data = padded.data();
-        }
         const CacheKey key = make_key(tokens, start, end, salt);
 
         // prepare_store takes a tuple of skipped (layer, ...) groups; nothing is skipped here
@@ -211,7 +204,10 @@ public:
                 if (const msgpack::Value* po = s0.find("offset")) po->as_int(off);
                 if (const msgpack::Value* pl = s0.find("length")) pl->as_int(len);
                 if (off >= 0 && len > 0 && size_t(off) + size_t(len) <= pool_bytes_) {
-                    std::memcpy(static_cast<char*>(pool_) + off, data, std::min<size_t>(size_t(len), want));
+                    // the slot is padded like an object: zero it first, since the pool keeps an earlier tenant's bytes
+                    char* slot = static_cast<char*>(pool_) + off;
+                    std::memset(slot, 0, std::min<size_t>(size_t(len), want));
+                    std::memcpy(slot, data, std::min<size_t>(size_t(len), bytes));
                     msgpack::Writer empty;
                     empty.binary("", 0);
                     std::vector<std::string> cargs{std::string(k.bytes().begin(), k.bytes().end()),
@@ -229,17 +225,18 @@ public:
             }
         }
 
-        // the object itself: one tile shaped exactly as the context that was registered
+        // The object itself, built once: the envelope's header, then the record copied straight into the space that
+        // header declares (padded to the object's shape - the reserve is zero-filled).  The frame is then sent from
+        // this buffer, so a 4.8 MB object is copied once on the way out instead of five times.
         msgpack::Writer env;
-        const TensorView tile{data, want};
-        encode_envelope(env, &tile, 1, 1, chunk_, per_token_);
-        msgpack::Writer data_wire;
-        data_wire.binary(env.bytes().data(), env.bytes().size());
-        std::vector<std::string> commit_args{
-            std::string(k.bytes().begin(), k.bytes().end()),
-            std::string(inst.bytes().begin(), inst.bytes().end()),
-            std::string(data_wire.bytes().begin(), data_wire.bytes().end()),
-        };
+        {
+            uint8_t* dst = encode_envelope_head(env, 1, chunk_, per_token_, want);
+            if (bytes) std::memcpy(dst, data, std::min<size_t>(bytes, want));
+        }
+        const std::string_view k_view(reinterpret_cast<const char*>(k.bytes().data()), k.bytes().size());
+        const std::string_view inst_view(reinterpret_cast<const char*>(inst.bytes().data()), inst.bytes().size());
+        const std::string_view env_view(reinterpret_cast<const char*>(env.bytes().data()), env.bytes().size());
+        const std::vector<std::string_view> commit_args{k_view, inst_view, env_view};
         if (!rpc_.call(Op::commit_store, commit_args, reply, why, 8000)) return lost("the store did not answer", why);
         bool stored = false;
         if (!reply.as_bool(stored) || !stored) {
