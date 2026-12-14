@@ -28,7 +28,10 @@ int main(int argc, char** argv) {
     const int interval = argc > 3 ? std::atoi(argv[3]) : 5;
     const bool bench = interval <= 0;
 
-    auto store = strata::core::lmcache_store_from_url(endpoint, "strata/live", 19531, 4242);
+    // bytes per token = the object size / chunk: 262144 makes a 64 MiB object, the shape another client measures at,
+    // which is what makes two numbers comparable
+    const int64_t per_token = argc > 4 ? std::atoll(argv[4]) : 19531;
+    auto store = strata::core::lmcache_store_from_url(endpoint, "strata/live", per_token, 4242);
     const int64_t chunk = store->chunk_tokens();
     const size_t bytes = store->object_bytes();
     const auto t0 = std::chrono::steady_clock::now();
