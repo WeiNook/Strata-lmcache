@@ -519,7 +519,8 @@ msgpack::Writer ContextSpec::encode() const {
     return w;
 }
 
-uint8_t* encode_envelope_head(msgpack::Writer& w, int64_t layers, int64_t slots, int64_t hidden, size_t payload) {
+uint8_t* encode_envelope_head(msgpack::Writer& w, int64_t layers, int64_t slots, int64_t hidden, size_t payload,
+                              size_t* header_len) {
     w.map(2);
     w.str("version"); w.integer(1);
     w.str("tensors"); w.array(1);
@@ -527,7 +528,11 @@ uint8_t* encode_envelope_head(msgpack::Writer& w, int64_t layers, int64_t slots,
     w.str("dtype"); w.str("uint8");
     w.str("shape"); w.array(3); w.integer(layers); w.integer(slots); w.integer(hidden);
     w.str("data");
-    return w.binary_reserve(payload);
+    uint8_t* dst = w.binary_reserve(payload);
+    // the header is everything up to and including the binary's own header: what the caller keeps, while the space the
+    // reserve opened for the payload is written by it
+    if (header_len != nullptr) *header_len = w.bytes().size() - payload;
+    return dst;
 }
 
 void encode_envelope(msgpack::Writer& w, const TensorView* tiles, size_t n, int64_t layers, int64_t slots,
@@ -619,9 +624,11 @@ bool scan_retrieve_reply(const char* data, size_t n, bool& success, const char**
             const uint8_t b = s.u8();
             success = b == 0xc3;
         } else if (name == "data") {
+            // str or bin: the server sends the record as a msgpack binary, but a str is the same bytes and older
+            // builds have used it - the length is all this needs
             bool is_bin = false;
             const uint64_t len = s.str_head(is_bin);
-            if (is_bin && s.p + len <= s.end) {
+            if (s.p + len <= s.end) {
                 *bin = reinterpret_cast<const char*>(s.p);
                 *bin_len = size_t(len);
                 s.p += len;
@@ -703,11 +710,11 @@ bool Rpc::call(Op op, const std::vector<std::string>& payloads, msgpack::Value& 
     std::vector<std::string_view> views;
     views.reserve(payloads.size());
     for (const std::string& p : payloads) views.emplace_back(p);
-    return call(op, views, reply, why, timeout_ms, body);
+    return call_views(op, views, reply, why, timeout_ms, body);
 }
 
-bool Rpc::call(Op op, const std::vector<std::string_view>& payloads, msgpack::Value& reply, std::string& why,
-               int timeout_ms, std::string* body) {
+bool Rpc::call_views(Op op, const std::vector<std::string_view>& payloads, msgpack::Value& reply, std::string& why,
+                     int timeout_ms, std::string* body) {
     const int64_t uid = ++uid_;
     // one msgpack object per frame: [uid][op][payload...], which is what the server asserts on
     msgpack::Writer id_bytes;

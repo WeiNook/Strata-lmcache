@@ -148,7 +148,8 @@ void encode_envelope(msgpack::Writer& w, const TensorView* tiles, size_t n, int6
                      int64_t hidden);
 // The one-tile envelope of an object with its payload left unwritten: the returned pointer is where the caller
 // puts the bytes, so the record is copied once - straight into the frame that is about to be sent.
-uint8_t* encode_envelope_head(msgpack::Writer& w, int64_t layers, int64_t slots, int64_t hidden, size_t payload);
+uint8_t* encode_envelope_head(msgpack::Writer& w, int64_t layers, int64_t slots, int64_t hidden, size_t payload,
+                              size_t* header_len);
 // prepare_retrieve's reply payload: the same envelope, decoded back into the caller's buffer.
 bool decode_envelope(const std::string& payload, std::string& out, std::string& why);
 // The same decode without the intermediate tree: the record is copied once, straight out of the reply's bytes.
@@ -167,8 +168,8 @@ public:
     // the same call with the payloads borrowed (the frames are written straight from the caller's buffers); `body`, when
     // given, receives the reply's last frame verbatim, moved - the record is then decoded in place instead of through
     // a tree that copies every byte of it
-    bool call(Op op, const std::vector<std::string_view>& payloads, msgpack::Value& reply, std::string& why,
-              int timeout_ms = 30000, std::string* body = nullptr);
+    bool call_views(Op op, const std::vector<std::string_view>& payloads, msgpack::Value& reply, std::string& why,
+                    int timeout_ms = 30000, std::string* body = nullptr);
     void set_timeout(int timeout_ms) { timeout_ms_ = timeout_ms; }
 private:
     Dealer& dealer_;
