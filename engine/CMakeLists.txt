@@ -262,7 +262,7 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(lmcache_rawframe_test src/core/lmcache_rawframe_test.cpp)
   target_include_directories(lmcache_rawframe_test PRIVATE include)
   # the gRPC transport on its own: one raw commit posted to a 0.5.9 store, and the status it answers with
-  add_executable(lmcache_grpc_probe src/core/lmcache_grpc_probe.cpp src/core/lmcache_grpc.cpp)
+  add_executable(lmcache_grpc_probe src/core/lmcache_grpc_probe.cpp src/core/lmcache_grpc.cpp src/core/lmcache_wire.cpp)
   target_include_directories(lmcache_grpc_probe PRIVATE include)
   target_link_libraries(lmcache_grpc_probe PRIVATE Threads::Threads)
   target_include_directories(lmcache_chunk_test PRIVATE include)
