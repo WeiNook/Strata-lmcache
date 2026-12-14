@@ -215,10 +215,7 @@ public:
                 return false;
             }
             {
-                if (slots->arr.empty()) {
-                    why = "the store reserved no slot for this object (key range or a full pool)";
-                    return false;
-                }
+                if (slots->arr.empty()) return true;   // the store already holds this chunk: not a failure
                 const msgpack::Value& s0 = slots->arr.front();
                 int64_t off = -1, len = 0;
                 if (const msgpack::Value* po = s0.find("offset")) po->as_int(off);
@@ -228,12 +225,15 @@ public:
                     char* slot = static_cast<char*>(pool_) + off;
                     std::memset(slot, 0, std::min<size_t>(size_t(len), want));
                     std::memcpy(slot, data, std::min<size_t>(size_t(len), bytes));
-                    // The slot already holds the bytes, so the commit's payload is EMPTY - not a msgpack binary of
-                    // length zero.  LMCache's own shm client commits b"" (transfer_context/shm.py:208); a `c4 00`
-                    // there reads as "the client sent a payload", and the object is never marked as stored.
+                    // The slot already holds the bytes, so the commit carries an EMPTY payload: msgpack's zero-length
+                    // binary (`c4 00`), which is what b"" decodes from on this transport.  A frame of no bytes at all is
+                    // "Input data was truncated" on the server - the ZMQ codec decodes every payload with msgspec.
+                    msgpack::Writer empty;
+                    empty.binary("", 0);
                     const std::string_view key_view(reinterpret_cast<const char*>(k.bytes().data()), k.bytes().size());
                     const std::string_view inst_v(reinterpret_cast<const char*>(inst.bytes().data()), inst.bytes().size());
-                    const std::vector<std::string_view> cviews{key_view, inst_v, std::string_view()};
+                    const std::string_view empty_v(reinterpret_cast<const char*>(empty.bytes().data()), empty.bytes().size());
+                    const std::vector<std::string_view> cviews{key_view, inst_v, empty_v};
                     if (!rpc_.call_views(Op::commit_store, cviews, reply, why, 12000))
                         return lost("the store did not answer", why);
                     bool stored = false;
@@ -341,6 +341,9 @@ public:
                 why = scan_why;
                 success = false;
             }
+            if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+                std::fprintf(stderr, "strata lmcache: attempt %d prepare_retrieve: %zu bytes success=%d bin=%zu\n",
+                             attempt, body.size(), success ? 1 : 0, bin_len);
             if (!success) {
                 // the failure's own words come from the reply, which was not parsed when the caller asked for the bytes
                 if (reply.kind == msgpack::Value::Kind::nil && !body.empty()) {
@@ -359,9 +362,15 @@ public:
                 // and worth reporting if it persists.
                 int64_t chunks = 0;
                 const bool told = prefetch_chunks(key.request_id, chunks, why);
+                // The prefetch is a job the lookup queued: a query that lands before it starts also answers no chunks.
+                // One zero is not enough to call it a miss - the same key answers a count microseconds later.
                 if (told && chunks <= 0) {
-                    absent = true;
-                    break;
+                    if (attempt >= 2) {
+                        absent = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                    continue;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(told ? 50 : 20));
             }
@@ -372,7 +381,14 @@ public:
         // pool case the reply carries no payload at all, so parsing it is cheap and the slot table is read from it.
         const char* record = bin;
         size_t record_len = bin_len;
-        if (success && record == nullptr && pool_ != nullptr) {
+        bool record_in_pool = false;   // a slot holds the object's bytes themselves, not an envelope around them
+        if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+            std::fprintf(stderr, "strata lmcache: after loop success=%d record=%p pool=%p bytes=%zu\n", success ? 1 : 0,
+                         (const void*)record, pool_, pool_bytes_);
+        // `record_len == 0`, not `record == nullptr`: the scanner points `bin` at a zero-length binary too, and a
+        // pointer-only test skipped the pool lookup every time (the store's answer is success, data=bin(0), slots in
+        // `context` - and the object was never read back).
+        if (success && record_len == 0 && pool_ != nullptr) {
             msgpack::Value tree;
             std::string tree_why;
             if (msgpack::decode(reinterpret_cast<const uint8_t*>(body.data()), body.size(), tree, tree_why)) reply = tree;
@@ -386,6 +402,10 @@ public:
                 if (off >= 0 && len > 0 && size_t(off) + size_t(len) <= pool_bytes_) {
                     record = static_cast<const char*>(pool_) + off;
                     record_len = size_t(len);
+                    record_in_pool = true;
+                } else if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr) {
+                    std::fprintf(stderr, "strata lmcache: slot off=%lld len=%lld pool=%zu\n", (long long)off,
+                                 (long long)len, pool_bytes_);
                 }
             }
         }
@@ -401,7 +421,9 @@ public:
         }
         if (success && record != nullptr && record_len > 0) {
             {
-                const bool decoded = decode_envelope_view(record, record_len, out, why);
+                // a pool slot is the object itself (what we wrote into it); an inline reply wraps it in an envelope
+                const bool decoded = record_in_pool ? (out.assign(record, record_len), true)
+                                                    : decode_envelope_view(record, record_len, out, why);
                 // (a release, not part of the answer: bounded, and never allowed to fail the read)
                 rpc_.call(Op::commit_retrieve, args, ignored, release_why, 1500);
                 if (!decoded) return false;
@@ -514,7 +536,13 @@ private:
                          static_cast<long long>(pool));
         void* p = ::mmap(nullptr, size_t(pool), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         ::close(fd);
-        if (p == MAP_FAILED) return;
+        if (p == MAP_FAILED) {
+            if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+                std::fprintf(stderr, "strata lmcache: mmap %lld failed: %s\n", (long long)pool, std::strerror(errno));
+            return;
+        }
+        if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+            std::fprintf(stderr, "strata lmcache: mmap ok at %p, %zu bytes\n", p, size_t(pool));
         if (pool_ != nullptr) ::munmap(pool_, pool_bytes_);
         pool_ = p;
         pool_bytes_ = size_t(pool);
