@@ -205,8 +205,17 @@ public:
         if (pool_ != nullptr) {
             const msgpack::Value* ctx = reply.find("context");
             const msgpack::Value* slots = ctx != nullptr ? ctx->find("slots") : nullptr;
-            if (slots != nullptr && slots->kind == msgpack::Value::Kind::array) {
-                if (slots->arr.empty()) return true;
+            if (slots == nullptr || slots->kind != msgpack::Value::Kind::array) {
+                // A pooled store answers with a slot table; no table means this instance is registered inline, and an
+                // inline write to a pooled store stores nothing and still says success.  Refusing is the honest answer.
+                why = "the store is pooled but its reply carried no slot table (inline instance?)";
+                return false;
+            }
+            {
+                if (slots->arr.empty()) {
+                    why = "the store reserved no slot for this object (key range or a full pool)";
+                    return false;
+                }
                 const msgpack::Value& s0 = slots->arr.front();
                 int64_t off = -1, len = 0;
                 if (const msgpack::Value* po = s0.find("offset")) po->as_int(off);
