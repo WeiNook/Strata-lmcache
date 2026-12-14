@@ -138,6 +138,7 @@ public:
         spec.num_layers = 1;
         spec.hidden_dim_size = per_token_;
         spec.num_physical_slots = chunk_;
+        spec.chunk_size = chunk_;
         msgpack::Writer w = spec.encode();
         std::vector<std::string> args{std::string(w.bytes().begin(), w.bytes().end())};
         if (!rpc_.call(Op::register_context, args, reply, why, kHandshakeMs))
