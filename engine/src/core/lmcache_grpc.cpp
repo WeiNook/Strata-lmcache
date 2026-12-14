@@ -240,13 +240,23 @@ private:
 
     bool send_body(int32_t stream, const std::string& body, std::string& why) {
         const std::string msg = grpc_message(body);
+        int64_t window = 65535;   // the protocol's initial send window, per stream
         size_t at = 0;
         while (at < msg.size()) {
-            const size_t take = std::min(kMaxFrameLen, msg.size() - at);
+            if (window <= 0) {
+                // Sending past the peer's window is a flow-control violation and the server answers it by closing the
+                // connection - which is exactly what a first version of this did with a 64 KiB body.
+                int64_t granted = 0;
+                if (!wait_send_window(granted, why)) return false;
+                window += granted;
+                if (window <= 0) continue;
+            }
+            const size_t room = size_t(std::min<int64_t>(int64_t(kMaxFrameLen), window));
+            const size_t take = std::min(room, msg.size() - at);
             const bool last = at + take == msg.size();
             if (!send_frame(0x0, last ? 0x1 : 0x0, stream, msg.substr(at, take), why)) return false;   // END_STREAM
             at += take;
-            if (!last && !wait_send_window(stream, why)) return false;
+            window -= int64_t(take);
         }
         if (msg.empty() && !send_frame(0x0, 0x1, stream, std::string(), why)) return false;
         return true;
@@ -254,15 +264,20 @@ private:
 
     // A page is larger than the peer's window: wait for WINDOW_UPDATE.  The increments are trusted to arrive; a store
     // that never grants them is a store that stopped answering, and the socket timeout ends the wait.
-    bool wait_send_window(int32_t /*stream*/, std::string& why) {
+    bool wait_send_window(int64_t& granted, std::string& why) {
         char hdr[9];
-        while (true) {
+        for (;;) {
             if (!read_exact(hdr, 9, why)) return false;
             const uint32_t len = (uint32_t(uint8_t(hdr[0])) << 16) | (uint32_t(uint8_t(hdr[1])) << 8) | uint8_t(hdr[2]);
             const uint8_t type = uint8_t(hdr[3]);
             std::string payload(len, '\0');
             if (len > 0 && !read_exact(&payload[0], len, why)) return false;
-            if (type == 0x8) return true;    // WINDOW_UPDATE
+            if (type == 0x8 && len == 4) {   // WINDOW_UPDATE
+                granted = (int64_t(uint8_t(payload[0])) << 24) | (int64_t(uint8_t(payload[1])) << 16) |
+                          (int64_t(uint8_t(payload[2])) << 8) | int64_t(uint8_t(payload[3]));
+                granted &= 0x7fffffff;
+                return true;
+            }
             if (type == 0x6) {               // PING: answer it
                 if (!send_frame(0x6, 0x1, 0, payload, why)) return false;
             }
