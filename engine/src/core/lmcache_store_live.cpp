@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
     std::vector<char> blob(bytes, 'x');
     int ok = 0, failed = 0, exact = 0, misses = 0;
     size_t total_bytes = 0;
+    double put_ms_sum = 0, get_ms_sum = 0;
 
     for (int i = 0; !bench ? true : i < seconds; ++i) {
         ids.resize(size_t(chunk));
@@ -48,7 +49,11 @@ int main(int argc, char** argv) {
         std::string back;
         bool present = false;
         std::string read_why;
+        const auto g0 = std::chrono::steady_clock::now();
         const bool got = store->get_object(ids, 0, chunk, back, present, read_why, "live");
+        const double get_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count();
+        put_ms_sum += put_ms;
+        get_ms_sum += get_ms;
         const bool same = got && present && back.size() == bytes && std::memcmp(back.data(), blob.data(), bytes) == 0;
 
         if (put) { ++ok; total_bytes += bytes; } else { ++failed; }
@@ -66,8 +71,15 @@ int main(int argc, char** argv) {
     }
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const int n = ok + failed;
     std::printf("%s: %d objects, %d ok, %d failed, %d byte-exact, %d miss, %.1f MiB in %.3f s = %.0f MiB/s\n",
-                bench ? "bench" : "run", ok + failed, ok, failed, exact, misses, double(total_bytes) / 1048576.0, secs,
+                bench ? "bench" : "run", n, ok, failed, exact, misses, double(total_bytes) / 1048576.0, secs,
                 secs > 0 ? double(total_bytes) / 1048576.0 / secs : 0.0);
+    if (n > 0) {
+        const double mib = double(bytes) / 1048576.0;
+        std::printf("  put: %.2f ms/object = %.0f MiB/s   get: %.2f ms/object = %.0f MiB/s\n", put_ms_sum / n,
+                    put_ms_sum > 0 ? mib * n / (put_ms_sum / 1000.0) : 0.0, get_ms_sum / n,
+                    get_ms_sum > 0 ? mib * n / (get_ms_sum / 1000.0) : 0.0);
+    }
     return 0;
 }

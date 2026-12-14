@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -287,10 +288,17 @@ public:
         // A lookup is on the request's critical path: it runs before the prefill can start.  A store that accepts the
         // request but never answers must not cost more than a moment - the caller then treats it as a miss and
         // prefills.  Four seconds covers a busy store; thirty froze the first token of every request.
-        if (!rpc_.call(Op::lookup, lookup_args, hit, why, 4000)) return lost("the store did not answer", why);
-        if (!lookup_hit(hit)) {
-            present = false;   // a miss, not an error
-            return true;
+        // The lookup is a round trip of its own; what it adds is the prefetch of a record that lives in a slower tier
+        // and the store's read lock.  `STRATA_LMCACHE_SKIP_LOOKUP=1` tries a read without it - measured, it is SLOWER
+        // (13.1 vs 11.2 ms per 4.77 MB object against a 0.5.7 store), because the prepare then answers false first and
+        // the retry path costs more than the lookup did.  Kept as a switch for another store version, not as a win.
+        static const bool skip_lookup = std::getenv("STRATA_LMCACHE_SKIP_LOOKUP") != nullptr;
+        if (!skip_lookup) {
+            if (!rpc_.call(Op::lookup, lookup_args, hit, why, 4000)) return lost("the store did not answer", why);
+            if (!lookup_hit(hit)) {
+                present = false;   // a miss, not an error
+                return true;
+            }
         }
 
         std::vector<std::string> args{
@@ -367,6 +375,16 @@ public:
                     record_len = size_t(len);
                 }
             }
+        }
+        const bool will_decode = success && record != nullptr && record_len > 0;
+        if (!will_decode && std::getenv("STRATA_LMCACHE_DUMP") != nullptr) {
+            // what a store that serves the bytes from its pool answers with, when this client could not use it
+            std::fprintf(stderr, "strata lmcache: retrieve reply, %zu bytes, success=%d, no record found:\n", body.size(),
+                         success ? 1 : 0);
+            for (size_t i = 0; i < body.size() && i < 400; ++i) {
+                std::fprintf(stderr, "%02x%s", uint8_t(body[i]), (i % 32 == 31) ? "\n" : " ");
+            }
+            std::fprintf(stderr, "\n");
         }
         if (success && record != nullptr && record_len > 0) {
             {
