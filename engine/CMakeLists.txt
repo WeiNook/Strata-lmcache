@@ -247,6 +247,9 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_link_libraries(lmcache_store_live PRIVATE Threads::Threads)
 
   add_executable(lmcache_chunk_test src/core/lmcache_chunk_test.cpp src/core/lmcache_chunk.cpp)
+  # the gRPC data plane's frame: byte layout against the other implementation, and views instead of copies
+  add_executable(lmcache_rawframe_test src/core/lmcache_rawframe_test.cpp)
+  target_include_directories(lmcache_rawframe_test PRIVATE include)
   target_include_directories(lmcache_chunk_test PRIVATE include)
   add_test(NAME lmcache_chunk_test COMMAND lmcache_chunk_test)
 endif()
