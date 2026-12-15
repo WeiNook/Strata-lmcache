@@ -1266,7 +1266,7 @@ int live(const std::string& endpoint) {
     s.model = "strata/tier-selftest";
     s.bytes_per_token = per_token();   // the fixture's shape, so one window is one object
     s.min_tokens = 256;
-    LmcacheTier tier(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, instance_id(1)));
+    LmcacheTier tier(s, lmcache_store_from_url(s.rpc, s.model, s.bytes_per_token, instance_id(1)));
 
     Session session = make_session(1024);
     const SessionFileIdentity id{0xabcdef0123456789ull, 0x0fedcba987654321ull};
@@ -1334,7 +1334,7 @@ int live(const std::string& endpoint) {
     // The deployment this was written for runs four engines against one store: what one publishes, another reads.
     // A second instance (another instance_id, same model and geometry) must find the first one's session.
     {
-        LmcacheTier second(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, instance_id(2)));
+        LmcacheTier second(s, lmcache_store_from_url(s.rpc, s.model, s.bytes_per_token, instance_id(2)));
         SavedConversation other;
         if (!second.restore(session.tokens, id, other, {}, why)) {
             std::fprintf(stderr, "live second engine restore: %s\n", why.c_str());
@@ -1347,8 +1347,8 @@ int live(const std::string& endpoint) {
     // so this is the case where a store that keys its prefetch state by it would make the two collide: every read
     // must still hit.
     {
-        LmcacheTier a(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, instance_id(3)));
-        LmcacheTier b(s, lmcache_zmq_store(s.rpc, s.model, s.bytes_per_token, instance_id(4)));
+        LmcacheTier a(s, lmcache_store_from_url(s.rpc, s.model, s.bytes_per_token, instance_id(3)));
+        LmcacheTier b(s, lmcache_store_from_url(s.rpc, s.model, s.bytes_per_token, instance_id(4)));
         std::atomic<int> hits{0};
         auto hammer = [&](LmcacheTier& t, int rounds) {
             for (int i = 0; i < rounds; ++i) {
@@ -1368,7 +1368,7 @@ int live(const std::string& endpoint) {
     {
         LmcacheSettings g = s;
         g.min_tokens = 8192;
-        LmcacheTier gated(g, lmcache_zmq_store(g.rpc, g.model, g.bytes_per_token, instance_id(5)));
+        LmcacheTier gated(g, lmcache_store_from_url(g.rpc, g.model, g.bytes_per_token, instance_id(5)));
         const SessionFileIdentity bid{0xaaaabbbbccccddddull, 0x1111222233334444ull};
         Session big = make_session(9216, 7);   // 36 whole chunks (its own opening, so no other fixture shadows it)
         if (!gated.publish(big.image, big.kv, big.tokens, bid, why)) {
@@ -1391,9 +1391,9 @@ int live(const std::string& endpoint) {
     {
         LmcacheSettings ls = s;
         ls.min_tokens = 512;
-        LmcacheTier apt(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(6)));
-        LmcacheTier bpt(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(7)));
-        LmcacheTier cpt(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(8)));
+        LmcacheTier apt(ls, lmcache_store_from_url(ls.rpc, ls.model, ls.bytes_per_token, instance_id(6)));
+        LmcacheTier bpt(ls, lmcache_store_from_url(ls.rpc, ls.model, ls.bytes_per_token, instance_id(7)));
+        LmcacheTier cpt(ls, lmcache_store_from_url(ls.rpc, ls.model, ls.bytes_per_token, instance_id(8)));
         const SessionFileIdentity pid{0x1111222233334444ull, 0x5555666677778888ull};
         Session first = make_session(1024, 31);
         Session second = make_session(1024, 31);
@@ -1434,8 +1434,8 @@ int live(const std::string& endpoint) {
     {
         LmcacheSettings ls = s;
         ls.min_tokens = 512;
-        LmcacheTier e0(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(9)));
-        LmcacheTier e1(ls, lmcache_zmq_store(ls.rpc, ls.model, ls.bytes_per_token, instance_id(10)));
+        LmcacheTier e0(ls, lmcache_store_from_url(ls.rpc, ls.model, ls.bytes_per_token, instance_id(9)));
+        LmcacheTier e1(ls, lmcache_store_from_url(ls.rpc, ls.model, ls.bytes_per_token, instance_id(10)));
         const SessionFileIdentity uid{0x0102030405060708ull, 0x090a0b0c0d0e0f10ull};
         std::vector<Session> users;
         users.reserve(3);

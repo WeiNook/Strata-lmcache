@@ -105,7 +105,7 @@ STRATA_LMCACHE_NAMESPACE=qwen3.8-flash-next      # what this model registers as;
 
 | setting | meaning | default |
 |---|---|---|
-| `STRATA_LMCACHE` | the store's data plane, `tcp://host:5555`. Empty = the tier is off and no other flag is read | empty |
+| `STRATA_LMCACHE` | the store's data plane: `tcp://host:5555` (ZMQ, 0.5.7), `shm://host:5555` (ZMQ + mapped L1 pool, same host), or `grpc://host:5555` (0.5.9). Empty = the tier is off and no other flag is read | empty |
 | `STRATA_LMCACHE_HTTP` | the store's report plane (the monitor reads `/status` from it). Derived from `STRATA_LMCACHE` when unset: `http://<same host>:8080` | derived |
 | `STRATA_LMCACHE_NAMESPACE` | the model name this engine registers and looks up under. Several models can share one store; each only ever touches its own | the model's name |
 | `STRATA_LMCACHE_REPLACE_RAM` | `1`: the store takes the place of the in-process conversation cache - a finished conversation is published and not parked here. See "Do I still need the RAM tier?" | 0 |
@@ -123,6 +123,24 @@ Two things bite when the store is not on the default ports or not on the same ne
   engine in a bridge container (the usual `-p 8083:8080` deployment) must reach it by the host's address, not
   `127.0.0.1`. Either add `--add-host=host.docker.internal:host-gateway` and use `tcp://host.docker.internal:8085`,
   or use the host's LAN IP. An engine that itself runs with `--network host` may keep `127.0.0.1`.
+
+### Which scheme, which store version
+
+| `STRATA_LMCACHE` | store | what travels |
+|---|---|---|
+| `tcp://host:5555` | 0.5.7, `--transport zmq` | the record inside the commit (msgpack frames) |
+| `shm://host:5555` | 0.5.7, `--transport zmq`, `--shm-name`, store and engine both `--ipc=host` | the record written into the store's mapped L1 pool; the commit is empty |
+| `grpc://host:5555` | 0.5.9, `--transport grpc` | one raw frame per call over HTTP/2 (no protobuf for the payload); register/lookup are small protobuf calls |
+
+0.5.9 removed the ZMQ frames these first two schemes speak (its RPC payloads are typed per operation, with no
+compatibility layer), so a 0.5.9 store needs `grpc://`. A 0.5.7 store does not serve `grpc://`. The client speaks HTTP/2
+itself (no gRPC library in the engine); `engine/src/core/lmcache_grpc.cpp` is the transport, and `lmcache_grpc_probe`
+walks register -> commit -> lookup -> retrieve against a real store without a model.
+
+One object is one gRPC message (`chunk_size x (bytes_per_token + 64)`); the 0.5.9 image tested took a 64 MiB object,
+so a page's size is bounded by the store's max message length setting rather than by the client. A body of several MB
+is also where the HTTP/2 flow control matters: the client tracks the per-stream and per-connection windows, applies the
+SETTINGS the server sends after its bandwidth probe, and answers PINGs while chunks are still going out.
 
 Because these are ordinary engine settings, all three delivery paths work with no extra plumbing: a model file's
 `env` block, a compose/`docker run -e`, or the settings page. `docs/SETTINGS.md` is generated from the same register, so

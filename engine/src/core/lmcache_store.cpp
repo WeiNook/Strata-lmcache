@@ -625,6 +625,11 @@ std::unique_ptr<LmcacheStore> lmcache_store_from_url(const std::string& url, con
     static const std::string kShm = "shm://";
     if (url.rfind(kShm, 0) == 0)
         return std::make_unique<ZmqStore>(url.substr(kShm.size()), model_name, bytes_per_token, instance_id, true);
+    // `grpc://host:port`: a 0.5.9 store's raw data plane (lmcache_grpc.cpp).  Its own client, not this one: the ZMQ
+    // frames these two share are gone from 0.5.9.
+    static const std::string kGrpc = "grpc://";
+    if (url.rfind(kGrpc, 0) == 0)
+        return lmcache_grpc_store(url, model_name, bytes_per_token, instance_id);
     static const std::string kTcp = "tcp://";
     const std::string endpoint = url.rfind(kTcp, 0) == 0 ? url.substr(kTcp.size()) : url;
     return std::make_unique<ZmqStore>(endpoint, model_name, bytes_per_token, instance_id, false);
