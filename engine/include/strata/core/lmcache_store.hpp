@@ -55,4 +55,9 @@ std::unique_ptr<LmcacheStore> lmcache_zmq_store(std::string endpoint, std::strin
 std::unique_ptr<LmcacheStore> lmcache_store_from_url(const std::string& url, const std::string& model_name,
                                                     int64_t bytes_per_token, int64_t instance_id);
 
+// `grpc://host:port` on a 0.5.9 store (docs/LMCACHE.md, "the gRPC data plane"): register over protobuf, then raw
+// frames for store and retrieve (with the lookup that locks the keys first).
+std::unique_ptr<LmcacheStore> lmcache_grpc_store(const std::string& endpoint, const std::string& model_name,
+                                                int64_t bytes_per_token, int64_t instance_id);
+
 }  // namespace strata::core

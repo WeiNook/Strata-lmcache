@@ -28,7 +28,13 @@ int main(int argc, char** argv) {
     const int interval = argc > 3 ? std::atoi(argv[3]) : 5;
     const bool bench = interval <= 0;
 
-    auto store = strata::core::lmcache_store_from_url(endpoint, "strata/live", 19531, 4242);
+    // bytes per token = the object size / chunk: 262144 makes a 64 MiB object, the shape another client measures at,
+    // which is what makes two numbers comparable
+    const int64_t per_token = argc > 4 ? std::atoll(argv[4]) : 19531;
+    // one instance per process: a store keeps the shape an instance first registered with, so a fixed id made a
+    // run at another object size see the previous run's tensor shape
+    const int64_t instance = 4242 + int64_t(reinterpret_cast<uintptr_t>(&endpoint) & 0xffff);
+    auto store = strata::core::lmcache_store_from_url(endpoint, "strata/live", per_token, instance);
     const int64_t chunk = store->chunk_tokens();
     const size_t bytes = store->object_bytes();
     const auto t0 = std::chrono::steady_clock::now();
@@ -40,7 +46,10 @@ int main(int argc, char** argv) {
 
     for (int i = 0; !bench ? true : i < seconds; ++i) {
         ids.resize(size_t(chunk));
-        for (int64_t k = 0; k < chunk; ++k) ids[size_t(k)] = int32_t(2000000 + i * 4096 + k);   // a new key each time
+        // a new key each time, and one that differs between object sizes: two runs at different per_token used the
+        // same ids, so the second read back the first run's record (content-addressed keys do not carry the shape)
+        const int32_t base = int32_t(2000000 + per_token * 33 + i * 4096);
+        for (int64_t k = 0; k < chunk; ++k) ids[size_t(k)] = int32_t(base + k);
         std::string why;
         const auto s0 = std::chrono::steady_clock::now();
         const bool put = store->put_object(ids, 0, chunk, blob.data(), bytes, why, "live");
