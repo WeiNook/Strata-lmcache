@@ -23,7 +23,8 @@ cmake --preset cpu-check
 cmake --build build/cpu-check -j8 --target lmcache_tier_test
 
 build/cpu-check/lmcache_tier_test                        # offline: an in-memory store
-build/cpu-check/lmcache_tier_test tcp://127.0.0.1:5555    # and again against a real LMCache store
+build/cpu-check/lmcache_tier_test tcp://127.0.0.1:5555    # and again against a real LMCache store (0.5.7, ZMQ)
+build/cpu-check/lmcache_tier_test grpc://127.0.0.1:5555   # ...or a 0.5.9 store (gRPC raw data plane)
 ctest --test-dir build/cpu-check -j8                     # the whole engine's CPU suite
 cd terminal && python3 -m unittest serve.test_lmcache_status -v
 ```
