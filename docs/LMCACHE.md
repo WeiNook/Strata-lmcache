@@ -130,12 +130,17 @@ Two things bite when the store is not on the default ports or not on the same ne
 |---|---|---|
 | `tcp://host:5555` | 0.5.7, `--transport zmq` | the record inside the commit (msgpack frames) |
 | `shm://host:5555` | 0.5.7, `--transport zmq`, `--shm-name`, store and engine both `--ipc=host` | the record written into the store's mapped L1 pool; the commit is empty |
-| `grpc://host:5555` | 0.5.9, `--transport grpc` | one raw frame per call over HTTP/2 (no protobuf for the payload); register/lookup are small protobuf calls |
+| `grpc://host:5555` | 0.5.9, `--transport grpc`; add `--shm-name <name>` (same host / same `/dev/shm`) to use the shared-memory pool | raw frames over HTTP/2 by default; with `--shm-name` the store advertises `shm_name`/`pool_size` in the registration reply and the engine writes objects straight into the mapped POSIX segment (`PrepareStore`/`CommitStore`/`PrepareRetrieve`/`CommitRetrieve`), no payload over HTTP/2 |
 
 0.5.9 removed the ZMQ frames these first two schemes speak (its RPC payloads are typed per operation, with no
 compatibility layer), so a 0.5.9 store needs `grpc://`. A 0.5.7 store does not serve `grpc://`. The client speaks HTTP/2
 itself (no gRPC library in the engine); `engine/src/core/lmcache_grpc.cpp` is the transport, and `lmcache_grpc_probe`
 walks register -> commit -> lookup -> retrieve against a real store without a model.
+
+With a 0.5.9 store started with `--shm-name` (for example `--shm-name lmc`, pool `/dev/shm/lmcache_l1_pool_lmc`),
+the engine detects the advertised pool from the registration reply and switches to the shared-memory path automatically;
+the scheme stays `grpc://` (the `shm://` scheme remains the 0.5.7 ZMQ pool). The store's `--shm-name` pool must be
+reachable by the engine, which means the same host (and the same `/dev/shm`, e.g. `--ipc=host` in containers).
 
 One object is one gRPC message (`chunk_size x (bytes_per_token + 64)`); the 0.5.9 image tested took a 64 MiB object,
 so a page's size is bounded by the store's max message length setting rather than by the client. A body of several MB
