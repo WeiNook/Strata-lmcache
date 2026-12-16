@@ -17,12 +17,15 @@
 #include "strata/core/lmcache_rawframe.hpp"
 
 #include <arpa/inet.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -591,6 +594,22 @@ public:
             h2_.close();
             return false;
         }
+        // A 0.5.9 store started with --shm-name advertises its L1 segment in the registration reply
+        // (RegisterKvCacheEngineDrivenContextResponse: shm_name=1, pool_size=2).  Such a store runs the
+        // ShmTransferStrategy and its raw frame methods reject every call ("the raw data plane needs an inline
+        // instance"), so the object goes prepare_store -> slot in the mapped pool -> commit_store instead (and
+        // prepare_retrieve -> slot -> commit_retrieve for reads).  A store without --shm-name advertises an empty
+        // pool and keeps the raw frames.
+        std::string shm_name;
+        int64_t pool_size = 0;
+        parse_register_shm(answer, shm_name, pool_size);
+        if (!shm_name.empty() && pool_size > 0) {
+            if (!map_pool(shm_name, pool_size, why)) {
+                error_ = why;
+                h2_.close();
+                return false;
+            }
+        }
         open_ = true;
         return true;
     }
@@ -598,6 +617,7 @@ public:
     void close() override {
         std::lock_guard<std::recursive_mutex> lk(mu_);
         h2_.close();
+        unmap_pool();
         open_ = false;
     }
 
@@ -611,6 +631,12 @@ public:
         std::lock_guard<std::recursive_mutex> lk(mu_);
         if (!open_ && !open(why)) return false;
         const size_t want = object_bytes();
+        if (bytes > want) {
+            why = "a record is " + std::to_string(bytes) + " bytes, more than the " + std::to_string(want) +
+                  "-byte object: raise STRATA_LMCACHE_BYTES_PER_TOKEN by " +
+                  std::to_string((bytes - want + size_t(chunk_) - 1) / size_t(chunk_)) + " or more";
+            return false;
+        }
         std::vector<char> padded;
         const void* payload = data;
         if (bytes < want) {
@@ -619,6 +645,7 @@ public:
             payload = padded.data();
         }
         const CacheKey key = make_key(tokens, start, end, salt);
+        if (pool_ != nullptr) return put_shm(key, want, payload, why);
         const msgpack::Writer kw = key.encode();
         std::string key_bytes(reinterpret_cast<const char*>(kw.bytes().data()), kw.bytes().size());
 
@@ -686,6 +713,7 @@ public:
             return false;
         }
         if (count <= 0) return true;   // a miss, not an error
+        if (pool_ != nullptr) return get_shm(key, out, present, why);
 
         // 3) retrieve the same range as a raw frame
         const msgpack::Writer rkw = key.encode();
@@ -759,6 +787,271 @@ private:
         return false;
     }
 
+    // ---- shared-memory pool (a 0.5.9 store started with --shm-name) ------------------------------------------
+    void parse_register_shm(const std::string& answer, std::string& name, int64_t& pool_size) const {
+        name.clear();
+        pool_size = 0;
+        size_t i = 0;
+        while (i < answer.size()) {
+            const uint8_t tag = uint8_t(answer[i++]);
+            const int field = tag >> 3;
+            const int wire = tag & 7;
+            if (wire == 0) {
+                const long long v = pb_get_varint(answer, i);
+                if (field == 2) pool_size = v;
+            } else if (wire == 2) {
+                const long long len = pb_get_varint(answer, i);
+                if (len < 0 || i + size_t(len) > answer.size()) break;
+                if (field == 1) name.assign(answer, i, size_t(len));
+                i += size_t(len);
+            } else if (wire == 5) {
+                i += 4;
+            } else if (wire == 1) {
+                i += 8;
+            } else {
+                break;
+            }
+        }
+    }
+
+    bool map_pool(const std::string& name, int64_t pool_size, std::string& why) {
+        unmap_pool();
+        const std::string path = "/" + name;
+        const int fd = ::shm_open(path.c_str(), O_RDWR, 0);
+        if (fd < 0) {
+            why = "the store advertises shared memory pool " + path + " (" + std::to_string(pool_size) +
+                  " bytes) but shm_open failed: " + std::strerror(errno);
+            return false;
+        }
+        struct stat st {};
+        if (::fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < pool_size) pool_size = st.st_size;
+        void* p = ::mmap(nullptr, size_t(pool_size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) {
+            why = "the store's shared memory pool " + path + " could not be mapped: " + std::strerror(errno);
+            return false;
+        }
+        pool_ = p;
+        pool_bytes_ = size_t(pool_size);
+        shm_name_ = name;
+        if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+            std::fprintf(stderr, "strata lmcache: mapped shared memory pool %s (%zu bytes)\n", path.c_str(), pool_bytes_);
+        return true;
+    }
+
+    void unmap_pool() {
+        if (pool_ != nullptr) {
+            ::munmap(pool_, pool_bytes_);
+            pool_ = nullptr;
+        }
+        pool_bytes_ = 0;
+        shm_name_.clear();
+    }
+
+    static bool pb_field_bytes(const std::string& b, int want_field, std::string& out) {
+        out.clear();
+        size_t i = 0;
+        while (i < b.size()) {
+            const uint8_t tag = uint8_t(b[i++]);
+            const int field = tag >> 3;
+            const int wire = tag & 7;
+            if (wire == 0) {
+                (void)pb_get_varint(b, i);
+            } else if (wire == 2) {
+                const long long len = pb_get_varint(b, i);
+                if (len < 0 || i + size_t(len) > b.size()) return false;
+                if (field == want_field) {
+                    out.assign(b, i, size_t(len));
+                    return true;
+                }
+                i += size_t(len);
+            } else if (wire == 5) {
+                i += 4;
+            } else if (wire == 1) {
+                i += 8;
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static bool pb_field_bool(const std::string& b, int want_field, bool& out) {
+        out = false;
+        size_t i = 0;
+        while (i < b.size()) {
+            const uint8_t tag = uint8_t(b[i++]);
+            const int field = tag >> 3;
+            const int wire = tag & 7;
+            if (wire == 0) {
+                const long long v = pb_get_varint(b, i);
+                if (field == want_field) {
+                    out = v != 0;
+                    return true;
+                }
+            } else if (wire == 2) {
+                const long long len = pb_get_varint(b, i);
+                if (len < 0 || i + size_t(len) > b.size()) return false;
+                i += size_t(len);
+            } else if (wire == 5) {
+                i += 4;
+            } else if (wire == 1) {
+                i += 8;
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static std::string key_pb(const CacheKey& key) {
+        std::string kpb;
+        pb_str(kpb, 1, key.model_name);
+        pb_int(kpb, 2, key.world_size);
+        pb_int(kpb, 3, key.worker_id);
+        pb_bytes(kpb, 4, key.token_bytes);
+        pb_int(kpb, 5, key.start);
+        pb_int(kpb, 6, key.end);
+        pb_str(kpb, 7, key.request_id);
+        pb_str(kpb, 8, key.cache_salt);
+        return kpb;
+    }
+
+    bool parse_slots(const std::string& ctx_bytes, std::vector<std::pair<int64_t, int64_t>>& slots, std::string& why) const {
+        slots.clear();
+        msgpack::Value val;
+        std::string dwhy;
+        if (!msgpack::decode(reinterpret_cast<const uint8_t*>(ctx_bytes.data()), ctx_bytes.size(), val, dwhy)) {
+            why = "the prepare reply context is not a msgpack map: " + dwhy;
+            return false;
+        }
+        const msgpack::Value* arr = val.find("slots");
+        if (arr == nullptr || arr->kind != msgpack::Value::Kind::array) {
+            why = "the prepare reply carried no slot table (inline instance?)";
+            return false;
+        }
+        for (const msgpack::Value& s : arr->arr) {
+            int64_t off = -1, len = 0;
+            if (const msgpack::Value* po = s.find("offset")) po->as_int(off);
+            if (const msgpack::Value* pl = s.find("length")) pl->as_int(len);
+            if (off < 0 || len <= 0 || size_t(off) + size_t(len) > pool_bytes_) {
+                why = "a slot descriptor points outside the shared memory pool";
+                return false;
+            }
+            slots.emplace_back(off, len);
+        }
+        return true;
+    }
+
+    bool put_shm(const CacheKey& key, size_t want, const void* payload, std::string& why) {
+        const std::string kpb = key_pb(key);
+        std::string req;
+        pb_msg(req, 1, kpb);
+        pb_int(req, 2, instance_);
+        std::string answer, status;
+        if (!post("/lmcache.mp.EngineDrivenService/PrepareStore", req, answer, status, why)) return false;
+        if (status != "0") {
+            why = "the store refused prepare_store (grpc " + status + "): " + answer;
+            return false;
+        }
+        std::string ctx;
+        if (!pb_field_bytes(answer, 1, ctx)) ctx.clear();
+        std::vector<std::pair<int64_t, int64_t>> slots;
+        if (!ctx.empty() && !parse_slots(ctx, slots, why)) return false;
+        if (!slots.empty()) {
+            size_t copied = 0;
+            for (const auto& [off, len] : slots) {
+                const size_t n = std::min<size_t>(size_t(len), want - copied);
+                char* slot = static_cast<char*>(pool_) + off;
+                std::memset(slot, 0, n);
+                if (n != 0) std::memcpy(slot, static_cast<const char*>(payload) + copied, n);
+                copied += n;
+                if (copied == want) break;
+            }
+            if (copied < want) {
+                why = "the shared memory slots hold fewer bytes (" + std::to_string(copied) + ") than the object (" +
+                      std::to_string(want) + ")";
+                return false;
+            }
+        }
+        std::string creq;
+        pb_msg(creq, 1, kpb);
+        pb_int(creq, 2, instance_);
+        pb_int(creq, 5, 1);              // chunk_count=1; chunk_start=0, data empty (bytes are in the pool)
+        if (!post("/lmcache.mp.EngineDrivenService/CommitStore", creq, answer, status, why)) return false;
+        if (status != "0") {
+            why = "the store refused commit_store (grpc " + status + "): " + answer;
+            return false;
+        }
+        bool ok = false;   // proto3 bool: a false field is omitted from the wire
+        (void)pb_field_bool(answer, 1, ok);
+        if (!ok) {
+            why = "the store reported commit_store did not complete";
+            return false;
+        }
+        return true;
+    }
+
+    bool get_shm(const CacheKey& key, std::string& out, bool& present, std::string& why) {
+        const std::string kpb = key_pb(key);
+        std::string req;
+        pb_msg(req, 1, kpb);
+        pb_int(req, 2, instance_);
+        std::string answer, status;
+        if (!post("/lmcache.mp.EngineDrivenService/PrepareRetrieve", req, answer, status, why)) return false;
+        if (status != "0") {
+            why = "the store refused prepare_retrieve (grpc " + status + "): " + answer;
+            return false;
+        }
+        bool success = false;
+        (void)pb_field_bool(answer, 1, success);
+        if (!success) return true;       // miss
+        auto fail = [&](const std::string& text) {
+            // release the read locks the server took for this transfer
+            std::string creq;
+            pb_msg(creq, 1, kpb);
+            pb_int(creq, 2, instance_);
+            pb_bool(creq, 3, true);
+            std::string a, st, w;
+            (void)post("/lmcache.mp.EngineDrivenService/CommitRetrieve", creq, a, st, w);
+            why = text;
+            return false;
+        };
+        std::string ctx, inline_data;
+        pb_field_bytes(answer, 3, ctx);
+        if (ctx.empty()) {
+            pb_field_bytes(answer, 2, inline_data);
+            if (inline_data.empty()) return fail("the store's prepare_retrieve reply had neither a slot table nor data");
+            out.assign(inline_data);
+            present = true;
+        } else {
+            std::vector<std::pair<int64_t, int64_t>> slots;
+            if (!parse_slots(ctx, slots, why)) return fail(why);
+            out.clear();
+            out.reserve(object_bytes());
+            for (const auto& [off, len] : slots)
+                out.append(static_cast<const char*>(pool_) + off, size_t(len));
+            present = true;
+        }
+        std::string creq;
+        pb_msg(creq, 1, kpb);
+        pb_int(creq, 2, instance_);
+        if (!post("/lmcache.mp.EngineDrivenService/CommitRetrieve", creq, answer, status, why)) return false;
+        if (status != "0") {
+            why = "the store refused commit_retrieve (grpc " + status + "): " + answer;
+            return false;
+        }
+        bool ok = false;   // proto3 bool: a false field is omitted from the wire
+        (void)pb_field_bool(answer, 1, ok);
+        if (!ok) {
+            why = "the store reported commit_retrieve did not complete";
+            return false;
+        }
+        if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+            std::fprintf(stderr, "strata lmcache: shm retrieve %zu bytes\n", out.size());
+        return true;
+    }
+
     CacheKey make_key(const std::vector<int32_t>& tokens, int64_t start, int64_t end, const char* salt) const {
         CacheKey key;
         key.model_name = model_;
@@ -796,6 +1089,9 @@ private:
     bool open_ = false;
     std::string error_;
     mutable uint64_t next_request_ = 1;
+    void* pool_ = nullptr;          // the store's L1 pool when the store registered with --shm-name (shm://0.5.9)
+    size_t pool_bytes_ = 0;
+    std::string shm_name_;
 };
 
 std::unique_ptr<LmcacheStore> make_grpc_store(const std::string& endpoint, const std::string& model_name,
