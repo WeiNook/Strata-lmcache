@@ -1,4 +1,4 @@
-﻿# Strata Engine - top-level build (P1.S1).
+# Strata Engine - top-level build (P1.S1).
 #
 # Targets (phase-1 Ă‚Â§P1.S1): `strata_artifact` (no CUDA dependency), `tests`.  `strata_plan` and the C++
 # `strata-pack` are added when their sources exist - a target with no sources would make the build graph
@@ -117,6 +117,31 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
+
+  # the LMCache shared cache tier (docs/LMCACHE.md), host only: wire, chunker, tier policy and the live store tool
+  find_package(Threads REQUIRED)
+  add_executable(lmcache_wire_test src/core/lmcache_wire_test.cpp src/core/lmcache_wire.cpp)
+  target_include_directories(lmcache_wire_test PRIVATE include)
+  add_test(NAME lmcache_wire_test COMMAND lmcache_wire_test)
+  add_executable(lmcache_tier_test src/core/lmcache_tier_test.cpp src/core/lmcache_tier.cpp
+                 src/core/lmcache_chunk.cpp src/core/lmcache_store.cpp src/core/lmcache_wire.cpp
+                 src/core/lmcache_grpc.cpp src/core/conversation_file.cpp)
+  target_include_directories(lmcache_tier_test PRIVATE include)
+  target_link_libraries(lmcache_tier_test PRIVATE Threads::Threads)
+  add_test(NAME lmcache_tier_test COMMAND lmcache_tier_test)
+  add_executable(lmcache_chunk_test src/core/lmcache_chunk_test.cpp src/core/lmcache_chunk.cpp)
+  target_include_directories(lmcache_chunk_test PRIVATE include)
+  add_test(NAME lmcache_chunk_test COMMAND lmcache_chunk_test)
+  add_executable(lmcache_rawframe_test src/core/lmcache_rawframe_test.cpp)
+  target_include_directories(lmcache_rawframe_test PRIVATE include)
+  add_test(NAME lmcache_rawframe_test COMMAND lmcache_rawframe_test)
+  add_executable(lmcache_store_live src/core/lmcache_store_live.cpp src/core/lmcache_store.cpp src/core/lmcache_wire.cpp
+                 src/core/lmcache_grpc.cpp)
+  target_include_directories(lmcache_store_live PRIVATE include)
+  target_link_libraries(lmcache_store_live PRIVATE Threads::Threads)
+  add_executable(lmcache_grpc_probe src/core/lmcache_grpc_probe.cpp src/core/lmcache_grpc.cpp src/core/lmcache_wire.cpp)
+  target_include_directories(lmcache_grpc_probe PRIVATE include)
+  target_link_libraries(lmcache_grpc_probe PRIVATE Threads::Threads)
 endif()
 
 if(STRATA_HIP_GFX906)
@@ -599,6 +624,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   add_executable(strata src/program/generate.cpp)
+  target_sources(strata PRIVATE src/core/lmcache_tier.cpp src/core/lmcache_store.cpp src/core/lmcache_wire.cpp
+    src/core/lmcache_chunk.cpp src/core/lmcache_grpc.cpp)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
 

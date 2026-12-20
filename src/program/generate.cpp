@@ -25,6 +25,8 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
+#include "strata/core/lmcache_tier.hpp"
+#include "strata/core/background_writer.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
@@ -111,6 +113,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <new>
 #include <charconv>
 #include <cmath>
@@ -7808,25 +7811,87 @@ int main(int argc, char** argv) {
             id.config = *config_fp;
             return true;
         };
+        // LMCache shared tier (docs/LMCACHE.md): the same session image, published to an LMCache store so another
+        // engine - or this one after a restart - can pick it up instead of reading the prompt again.  Off unless
+        // STRATA_LMCACHE names a store.  Reads and writes use two connections: the serve loop reads, the background
+        // writer publishes, so a large publish never holds up a request.
+        std::unique_ptr<strata::core::LmcacheTier> lmcache_tier;
+        std::mutex lmcache_mu;
+        std::unique_ptr<strata::core::LmcacheTier> lmcache_pub;
+        std::mutex lmcache_pub_mu;
+        std::optional<strata::core::SessionFileIdentity> lmcache_id;
+        if (const auto lc = strata::core::lmcache_settings(); lc.enabled) {
+            const std::string name = lc.model.empty() ? std::string("strata") : lc.model;
+            std::random_device rd;
+            const int64_t instance = int64_t(((uint64_t(rd()) << 32) | uint64_t(rd())) & 0x7fffffffffffffffULL);
+            lmcache_tier = std::make_unique<strata::core::LmcacheTier>(
+                lc, strata::core::lmcache_store_from_url(lc.rpc, name, lc.bytes_per_token, instance));
+            lmcache_pub = std::make_unique<strata::core::LmcacheTier>(
+                lc, strata::core::lmcache_store_from_url(lc.rpc, name, lc.bytes_per_token, instance ^ 0x5bd1e995));
+            std::fprintf(stderr, "strata serve: shared cache: %s",
+                         strata::core::lmcache_info_line(lc, lmcache_tier->stats()).c_str());
+            strata::core::SessionFileIdentity id;
+            std::string e;
+            if (session_identity(id, e, {})) lmcache_id = id;
+            else std::fprintf(stderr, "strata serve: shared cache: not usable: the model cannot be fingerprinted (%s)\n",
+                              e.c_str());
+        }
+        const bool lmcache_primary = lmcache_tier != nullptr && lmcache_tier->settings().replace_ram;
+        auto lmcache_publish = [&](const strata::core::SavedConversation& img, const char* why) {
+            if (!lmcache_pub || !lmcache_id || img.live.ids.empty()) return;
+            try {
+                std::string e;
+                std::vector<int32_t> ids(img.live.ids.begin(), img.live.ids.end());
+                std::lock_guard<std::mutex> lk(lmcache_pub_mu);
+                const auto t0 = Clock::now();
+                if (lmcache_pub->publish(img, *lmcache_id, ids, e)) {
+                    std::fprintf(stderr, "strata serve: shared cache: published %zu tokens (%s) id=%016llx/%016llx in %.1f ms; %s",
+                                 ids.size(), why, (unsigned long long) lmcache_id->model,
+                                 (unsigned long long) lmcache_id->config,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 strata::core::lmcache_info_line(lmcache_pub->settings(), lmcache_pub->stats()).c_str());
+                } else {
+                    std::fprintf(stderr, "strata serve: shared cache: not published (%s): %s\n", why, e.c_str());
+                }
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "strata serve: shared cache: not published (%s): out of memory\n", why);
+            }
+        };
+        std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> lmcache_writer;
+        if (lmcache_pub && lmcache_id) {
+            lmcache_writer.emplace([&](const strata::core::SavedConversation& s) {
+                lmcache_publish(s, "published to the shared cache");
+                return uint64_t{0};
+            });
+        }
+        auto lmcache_reclaim = [&]() -> size_t {
+            if (!lmcache_writer) return 0;
+            size_t n = 0;
+            for (auto& d : lmcache_writer->take_done()) n += d.item.bytes();
+            return n;
+        };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
         auto park_current_body = [&](size_t held) -> bool {
-            if (!conversations.enabled() || !live_ok || live.empty()) return true;
+            if ((!conversations.enabled() && !lmcache_writer) || !live_ok || live.empty()) return true;
+            const bool ram_cache = conversations.enabled();
             // --conversation-cache-min-tokens: a short conversation is not worth one of the slots.  Parking is a
             // switch-time decision, so a client's small side requests would otherwise park themselves and, once the
             // cache is full, evict the long conversation they were interleaved with (oldest first) - the reuse it
             // wanted.  Returning true is the same non-error skip the byte-budget and RAM-floor paths below take.
-            if (!conversations.wants((int64_t) live.size())) {
+            if (ram_cache && !conversations.wants((int64_t) live.size())) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens, below the %lld "
                                      "minimum; parked=%zu)\n",
                              live.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
-                return true;
+                if (!lmcache_writer) return true;
             }
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
-            if (const size_t dropped = conversations.drop_superseded(live, live_imgs, checks, cvec_cached))
-                std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
-                             "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
+            if (ram_cache) {
+                if (const size_t dropped = conversations.drop_superseded(live, live_imgs, checks, cvec_cached))
+                    std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
+                                 "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
+            }
             // A layer split parks one image per stage: the first stage's (with the draft layer's K/V) and one per
             // later stage (without it - the draft ring is saved once).  The checkpoints are MOVED apart into their
             // stage parts for the capture and put back together whichever way this ends (no running state copied).
@@ -7842,7 +7907,7 @@ int main(int argc, char** argv) {
                 ~MergeBack() { if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
             } merge_back{cs, checks, n_st > 0};
             const strata::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
-            auto reuse = conversations.take_reuse();
+            auto reuse = ram_cache ? conversations.take_reuse() : strata::core::ConversationKvReuse{};
             std::vector<strata::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
             stage_reuse.resize(n_st);
             reuse.stages.clear();
@@ -7892,10 +7957,10 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
-            if (!conversations.make_room(estimate, held)) {
+            if (ram_cache && !conversations.make_room(estimate, held)) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
-                return true;
+                if (!lmcache_writer) return true;
             }
             const auto t0 = Clock::now();
             try {
@@ -7955,11 +8020,29 @@ int main(int argc, char** argv) {
                     return true;
                 }
                 const size_t snapshot_bytes = image.bytes();
-                const bool stored = conversations.put(std::move(image), held);
-                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
-                             stored ? "parked" : "skipped", live.size(),
-                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
+                const size_t park_tokens = live.size();
+                bool queued = false;
+                if (lmcache_writer && !image.live.ids.empty()) {
+                    if (ram_cache) {
+                        strata::core::SavedConversation lmc_img = image;   // the store takes the copy; RAM keeps the original
+                        lmcache_writer->push(std::move(lmc_img));
+                    } else {
+                        lmcache_writer->push(std::move(image));            // RAM off: the store takes the image itself
+                    }
+                    queued = true;
+                }
+                const bool stored = ram_cache && conversations.put(std::move(image), held);
+                if (ram_cache || queued) {
+                    std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
+                                 stored ? "parked" : "skipped", park_tokens,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
+                }
+                if (queued) {
+                    std::fprintf(stderr, "strata serve: shared cache: handed %zu tokens (%zu MiB) to the store%s\n",
+                                 park_tokens, snapshot_bytes >> 20, stored ? " and kept in the RAM tier" : "");
+                    lmcache_reclaim();
+                }
             } catch (const std::bad_alloc&) {
                 // The active state has not been touched. Continue with normal
                 // prompt processing rather than killing a serving process.
@@ -10284,6 +10367,8 @@ int main(int argc, char** argv) {
             std::optional<strata::core::SavedConversation> incoming;
             if (parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(conversations.take(parked.index));
             if (incoming) slot_source = -1;
+            int64_t restore_tokens = parked.tokens;
+            bool restore_live = parked.live;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
             if (incoming && incoming->stage_images.size() != stages.size()) {
@@ -10306,6 +10391,74 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
                 incoming.reset();
                 err.clear();
+            }
+            // The shared tier above the conversation cache (docs/LMCACHE.md): a sibling engine, or this one before
+            // a restart, may already hold this prefix.  The store's session carries its hashes and its identity,
+            // both checked before the image is used, so a stale or foreign entry is refused here.
+            if (lmcache_tier && lmcache_id && stages.empty() && !ids.empty() &&
+                (int64_t) ids.size() >= lmcache_tier->settings().min_tokens) {
+                const auto t0 = Clock::now();
+                const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
+                strata::core::SavedConversation lc_image;
+                std::string why;
+                bool got = false;
+                try {
+                    strata::core::SessionReadLimits limits;
+                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                    limits.admit = [floor, &o](uint64_t need, std::string& w) {
+                        const auto mem = strata::core::sample_host_memory();
+                        if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
+                                                                    need, floor)) return true;
+                        w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                            std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
+                        return false;
+                    };
+                    if (strata::core::conversation_session_read_limits(limits, ss, g, mtp.kv_state(),
+                            (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) {
+                        const std::vector<int32_t> lc_ids(ids.begin(), ids.end());
+                        std::lock_guard<std::mutex> lk(lmcache_mu);
+                        got = lmcache_tier->restore(lc_ids, *lmcache_id, floor_tokens, lc_image, limits, why);
+                    }
+                } catch (const std::bad_alloc&) {
+                    why = "not enough RAM to read it";
+                }
+                if (got) {
+                    auto image_prefix = [](const strata::core::SavedConversation& s, const auto& prompt,
+                                           const std::vector<ImgKey>& images, bool cvec) -> std::pair<int64_t, bool> {
+                        std::pair<int64_t, bool> m{0, false};
+                        if (s.cvec != cvec) return m;
+                        const int64_t l = strata::core::conversation_prefix(s.live, prompt, images);
+                        if (l > m.first) m = {l, true};
+                        for (const auto& c : s.checkpoints) {
+                            const int64_t n = strata::core::conversation_prefix(c, prompt, images);
+                            if (n > m.first) m = {n, false};
+                        }
+                        return m;
+                    };
+                    const auto matched = image_prefix(lc_image, ids, req_imgs, want_cvec);
+                    if (matched.first > floor_tokens &&
+                        strata::core::conversation_snapshot_validate(lc_image, ss, g,
+                            use_mtp && stages.empty() ? &mtp.kv_state() : nullptr, err)) {
+                        std::fprintf(stderr, "strata serve: shared cache: read %zu tokens back in %.1f ms (this prompt "
+                                             "starts with %lld of them); %s", lc_image.live.ids.size(),
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                     (long long) matched.first,
+                                     strata::core::lmcache_info_line(lmcache_tier->settings(), lmcache_tier->stats()).c_str());
+                        incoming.emplace(std::move(lc_image));
+                        restore_tokens = matched.first;
+                        restore_live = matched.second;
+                        slot_source = -1;
+                    } else {
+                        std::fprintf(stderr, "strata serve: shared cache: dropped a restored session (%lld of this prompt)%s%s\n",
+                                     (long long) matched.first, err.empty() ? "" : ": ", err.c_str());
+                        err.clear();
+                    }
+                } else {
+                    std::fprintf(stderr, "strata serve: shared cache: no hit for %zu tokens id=%016llx/%016llx (%s)\n",
+                                 ids.size(), (unsigned long long) lmcache_id->model,
+                                 (unsigned long long) lmcache_id->config,
+                                 why.empty() ? "nothing for this prefix" : why.c_str());
+                }
             }
             // Preserve the outgoing branch before any checkpoint rewind, reset,
             // or incoming restore overwrites the positional state it requires.
@@ -10410,8 +10563,8 @@ int main(int argc, char** argv) {
                     if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
                 }
                 cvec_cached = incoming->cvec;
-                resume = parked.tokens;
-                from_live = parked.live;
+                resume = restore_tokens;
+                from_live = restore_live;
                 if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
@@ -12210,6 +12363,18 @@ int main(int argc, char** argv) {
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt);
             std::fflush(stdout);
+            // The response is out.  With STRATA_LMCACHE_REPLACE_RAM the store holds this conversation's state, so it
+            // is published here rather than when a later request happens to displace it: another instance - or this
+            // one after a restart - can then serve the next turn.  The transfer runs on the writer's thread: this
+            // request does not wait for it, and a failure costs the reuse and nothing else.
+            if (lmcache_primary && !cancelled && !live.empty()) {
+                const auto t_pub = Clock::now();
+                if (park_current(0))
+                    std::fprintf(stderr, "strata serve: shared cache: published the finished conversation in %.1f ms\n",
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t_pub).count());
+                else
+                    std::fprintf(stderr, "strata serve: shared cache: not published after the response\n");
+            }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
