@@ -958,6 +958,14 @@ private:
         if (!pb_field_bytes(answer, 1, ctx)) ctx.clear();
         std::vector<std::pair<int64_t, int64_t>> slots;
         if (!ctx.empty() && !parse_slots(ctx, slots, why)) return false;
+        if (slots.empty()) {
+            // PrepareStore reserved no slot: the store already holds this key (it keeps the first object given for a
+            // key), so there is nothing to copy and no pending transfer for CommitStore to finish.  CommitStore would
+            // answer success=false for the missing reservation; that is dedup, not a failed write.
+            if (std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+                std::fprintf(stderr, "strata lmcache: shm prepare reserved no slot (object already present)\n");
+            return true;
+        }
         if (!slots.empty()) {
             size_t copied = 0;
             for (const auto& [off, len] : slots) {
