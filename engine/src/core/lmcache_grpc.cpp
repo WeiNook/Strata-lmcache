@@ -713,23 +713,28 @@ public:
             return false;
         }
 
-        // 2) wait for the prefetch to finish: chunk_count > 0 means the range is served, 0 is a miss
+        // 2) wait for the prefetch to finish.  The store's WaitPrefetchStatus blocks until the prefetch completes (up
+        //    to the 2 s asked for here) and answers chunk_count: > 0 a hit, 0 the final answer of a miss (including a
+        //    lookup the load policy declined).  Only a reply *without* chunk_count means "still running" (the wait
+        //    timed out and the job is kept).  A 0 is final - retrying it used to cost ten Wait calls and ~300 ms of
+        //    sleeps for every probe that missed, and a head walk probes once per missed length, so a cold prefix or a
+        //    head shorter than the prompt paid seconds for nothing.
         std::string wreq;
         pb_str(wreq, 1, key.request_id);
         pb_double(wreq, 2, 2.0);
         int64_t count = 0;
+        bool answered = false;
         for (int i = 0; i < 10; ++i) {
             if (!post("/lmcache.mp.LookupService/WaitPrefetchStatus", wreq, answer, status, why)) return false;
-            count = 0;
-            if (!parse_chunk_count(answer, count)) count = 0;
-            if (status != "0" || count > 0) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            if (status != "0") break;
+            answered = parse_chunk_count(answer, count);
+            if (answered) break;   // 0 (miss) and > 0 (hit) are both final; retry only a wait that timed out
         }
         if (status != "0") {
             why = "the store refused the prefetch wait (grpc " + status + "): " + answer;
             return false;
         }
-        if (count <= 0) return true;   // a miss, not an error
+        if (!answered || count <= 0) return true;   // a miss (or not done after the wait budget), not an error
         if (pool_ != nullptr) return get_shm(key, out, present, why);
 
         // 3) retrieve the same range as a raw frame
