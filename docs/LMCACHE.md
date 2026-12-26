@@ -113,6 +113,7 @@ STRATA_LMCACHE_NAMESPACE=qwen3.8-flash-next      # what this model registers as;
 | `STRATA_LMCACHE_NAMESPACE` | the model name this engine registers and looks up under. Several models can share one store; each only ever touches its own | the model's name |
 | `STRATA_LMCACHE_REPLACE_RAM` | `1`: the store takes the place of the in-process conversation cache - a finished conversation is published and not parked here. See "Do I still need the RAM tier?" | 0 |
 | `STRATA_LMCACHE_BYTES_PER_TOKEN` | the state's size per token, which fixes the object shape. Both ends of a namespace must use the same value, so changing it invalidates what is stored under it | 19531 (~19 KB, this geometry) |
+| `STRATA_LMCACHE_CHUNK_TOKENS` | tokens per store object: a multiple of 256 in [256, 16384]. One object is `chunk x (bytes_per_token + 64)` bytes, and each object costs 2-4 small gRPC control calls no matter how its bytes travel, so a larger chunk is the main throughput lever for the 0.5.9 store: 1024 -> 19.1 MiB objects, 2048 -> 38.3 MiB, 3072 -> 57.4 MiB at the default per-token size. Every engine sharing a store and a namespace must use the same value (the object range and shape are part of the key), and changing it needs a fresh namespace or a restarted store. In the shared-memory path the bytes never enter a gRPC message; the raw frame path must keep one object at or below 64 MiB (verified), which is about 3072-3328 tokens at the default per-token size. A larger chunk also coarsens resume: publish stores `floor(tokens / chunk) * chunk` tokens | 256 |
 | `STRATA_LMCACHE_MIN_TOKENS` | the cost gate: a prefix shorter than this is not published (the transfer would cost more than the read it saves) | 8192 |
 | `STRATA_LMCACHE_HEAD_CHECKPOINTS` | extra branch points the *shared head* carries besides its own running state, newest first. Each is ~118 MB on a large model, so 0 (what the container sets) keeps none and the head is just the state at its end; the older ones only serve branching inside one process, which the RAM tier covers. 0 keeps none, 64 keeps all | 1 |
 | `STRATA_LMCACHE_HEAD_EVERY` | one shared head per this many tokens. A head is ~118 MB of running state, so a head every turn fills a 16 GB store within a long conversation's hundred turns. With a span set, the head is written at the checkpoint nearest the span start, and a reader whose prefix falls between two heads resumes the newer one and recomputes at most one span. A conversation that reaches the publish without a checkpoint to place the head on (a single long turn) gets the head at the turn's end instead of no head at all. `0` restores the old every-turn behaviour | 16384 |
@@ -145,10 +146,12 @@ the engine detects the advertised pool from the registration reply and switches 
 the scheme stays `grpc://` (the `shm://` scheme remains the 0.5.7 ZMQ pool). The store's `--shm-name` pool must be
 reachable by the engine, which means the same host (and the same `/dev/shm`, e.g. `--ipc=host` in containers).
 
-One object is one gRPC message (`chunk_size x (bytes_per_token + 64)`); the 0.5.9 image tested took a 64 MiB object,
-so a page's size is bounded by the store's max message length setting rather than by the client. A body of several MB
-is also where the HTTP/2 flow control matters: the client tracks the per-stream and per-connection windows, applies the
-SETTINGS the server sends after its bandwidth probe, and answers PINGs while chunks are still going out.
+On the raw frame path one object is one gRPC message (`chunk_size x (bytes_per_token + 64)`); the 0.5.9 image
+tested took a 64 MiB object, and the client now refuses a raw open whose object would exceed 64 MiB (the shared-memory
+path has no such message, only the slot in `/dev/shm`). Chunk size is `STRATA_LMCACHE_CHUNK_TOKENS` (default 256): the
+store's chunk size stays the default minimum, and the engine registers its own. A body of several MB is also where the
+HTTP/2 flow control matters: the client tracks the per-stream and per-connection windows, applies the SETTINGS the
+server sends after its bandwidth probe, and answers PINGs while chunks are still going out.
 
 Because these are ordinary engine settings, all three delivery paths work with no extra plumbing: a model file's
 `env` block, a compose/`docker run -e`, or the settings page. `docs/SETTINGS.md` is generated from the same register, so
@@ -534,7 +537,7 @@ bytes of every RPC payload, so both can be re-verified against a new LMCache ver
   Equal keys and equal ids mean the store or the timing (the writer was still sending); a different key means the
   prefix differs (another system prompt, tokenizer or model build); a different id means the two engines'
   fingerprints differ (image version, `KV`, `CONTEXT`, `VISION`, rope, a native switch). Two engines must also use
-  the same `STRATA_LMCACHE_NAMESPACE` and `STRATA_LMCACHE_BYTES_PER_TOKEN`.
+  the same `STRATA_LMCACHE_NAMESPACE`, `STRATA_LMCACHE_BYTES_PER_TOKEN` and `STRATA_LMCACHE_CHUNK_TOKENS`.
 * **A model name in the monitor that is not yours.** Two engines registered with the same `STRATA_LMCACHE_NAMESPACE`, or
   the namespace defaulted differently (the model's folder name) - set it explicitly to make the grouping certain.
 
