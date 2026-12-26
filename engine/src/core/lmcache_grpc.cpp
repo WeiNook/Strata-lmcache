@@ -562,7 +562,9 @@ class GrpcStore : public LmcacheStore {
 public:
     GrpcStore(std::string host, std::string port, std::string model_name, int64_t bytes_per_token, int64_t instance_id)
         : host_(std::move(host)), port_(std::move(port)), model_(std::move(model_name)),
-          per_token_(std::max<int64_t>(1, bytes_per_token) + kSlackPerToken), instance_(instance_id) {}
+          per_token_(std::max<int64_t>(1, bytes_per_token) + kSlackPerToken), instance_(instance_id) {
+        if (const int64_t c = chunk_tokens_from_env(); c > 0) chunk_ = c;
+    }
 
     bool open(std::string& why) override {
         std::lock_guard<std::recursive_mutex> lk(mu_);
@@ -610,6 +612,21 @@ public:
                 return false;
             }
         }
+        // An object is one gRPC message on the raw path (the store was verified with 64 MiB bodies); on the shared
+        // memory path the bytes never enter a message, only the per-object control calls do.
+        if (pool_ == nullptr && object_bytes() > kMaxRawObjectBytes) {
+            why = "one object is " + std::to_string(object_bytes()) + " bytes (" + std::to_string(chunk_) + " tokens x " +
+                  std::to_string(per_token_) + "), more than the " + std::to_string(kMaxRawObjectBytes >> 20) +
+                  " MiB the raw gRPC path is verified with: lower STRATA_LMCACHE_CHUNK_TOKENS (at most " +
+                  std::to_string(max_raw_chunk_tokens()) + " at " + std::to_string(per_token_) +
+                  " bytes per token) or use a store started with --shm-name on this host";
+            error_ = why;
+            h2_.close();
+            return false;
+        }
+        if (chunk_ != kChunkTokens || std::getenv("STRATA_LMCACHE_DUMP") != nullptr)
+            std::fprintf(stderr, "strata lmcache: %lld-token chunks -> %zu-byte objects on the %s path\n",
+                         (long long) chunk_, object_bytes(), pool_ == nullptr ? "raw gRPC" : "shared-memory");
         open_ = true;
         return true;
     }
@@ -745,8 +762,35 @@ public:
     int64_t chunk_tokens() const override { return chunk_; }
 
 private:
+    // One object holds chunk_ tokens: chunk_ * (bytes_per_token + 64) bytes.  256 is the store's default and what every
+    // build before this setting registered.  STRATA_LMCACHE_CHUNK_TOKENS raises it to cut the number of control round
+    // trips per object: each object costs 2-4 gRPC calls (PrepareStore/CommitStore; Lookup/WaitPrefetchStatus/
+    // PrepareRetrieve/CommitRetrieve) however its bytes travel.  A shared-memory store only moves the bytes through
+    // /dev/shm, so a larger object costs almost nothing there; the raw frame path carries one object per gRPC message
+    // and stays under kMaxRawObjectBytes (checked in open(), once the reply says which path the store uses).
+    static int64_t chunk_tokens_from_env() {
+        const char* e = std::getenv("STRATA_LMCACHE_CHUNK_TOKENS");
+        if (e == nullptr || e[0] == '\0') return 0;
+        char* end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);
+        if (end == e || *end != '\0' || v < kChunkTokens || v % kChunkTokens != 0 || v > kMaxChunkTokens) {
+            std::fprintf(stderr, "strata lmcache: ignoring STRATA_LMCACHE_CHUNK_TOKENS=%s (want a multiple of %lld from "
+                                 "%lld to %lld); keeping %lld\n", e, (long long) kChunkTokens, (long long) kChunkTokens,
+                                 (long long) kMaxChunkTokens, (long long) kChunkTokens);
+            return 0;
+        }
+        return int64_t(v);
+    }
+
+    // Largest chunk (a multiple of 256) whose object fits one raw gRPC message at this per-token size.
+    int64_t max_raw_chunk_tokens() const {
+        return int64_t(kMaxRawObjectBytes / size_t(std::max<int64_t>(1, per_token_)) / size_t(kChunkTokens)) * kChunkTokens;
+    }
+
     static constexpr int64_t kSlackPerToken = 64;
     static constexpr int64_t kChunkTokens = 256;
+    static constexpr int64_t kMaxChunkTokens = 16384;
+    static constexpr size_t kMaxRawObjectBytes = size_t(64) << 20;
 
     static void pb_varint(std::string& out, uint64_t v) {
         while (v >= 0x80) { out.push_back(char((v & 0x7f) | 0x80)); v >>= 7; }
